@@ -1,0 +1,21 @@
+namespace dclean
+
+test "sizes read like the original" {
+    assert human(0) == "0 B"
+    assert human(1023) == "1023 B"
+    assert human(1024) == "1.0 KiB"
+    assert human(1075) == "1.0 KiB"
+    assert human(1076) == "1.1 KiB"
+    assert human(1280) == "1.2 KiB"
+    assert human(1792) == "1.8 KiB"
+    assert human(1048575) == "1024.0 KiB"
+    assert human(1048576) == "1.0 MiB"
+    assert human(10389979136) == "9.7 GiB"
+    assert human(1125899906842624) == "1024.0 TiB"
+}
+
+test "error chains read like the original" {
+    assert render(fault("a")) == "Error: a\n"
+    assert render(within(fault("b"), "a")) == "Error: a\n\nCaused by:\n    b\n"
+    assert render(within(within(fault("c"), "b"), "a")) == "Error: a\n\nCaused by:\n    0: b\n    1: c\n"
+}

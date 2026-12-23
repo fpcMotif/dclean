@@ -1,0 +1,99 @@
+namespace dclean
+
+const FOLDERS_PER_JOB: u64 = 32
+
+priv struct Folder {
+    owner: u64,
+    path: std.bytes.Bytes,
+}
+
+priv struct Scanned {
+    sums: Vec<(u64, u64)>,
+    folders: Vec<Folder>,
+}
+
+priv fn blocks(st: std.sys.CStat) -> u64 {
+    let n = std.sys.stat_blocks(st)
+    if n > 0 { n.to_u64() * 512 } else { 0 }
+}
+
+priv fn scan(folders: [Folder], from: u64) -> Scanned needs { std.os.Libc, walk.DarwinBulkSys } {
+    let out = Scanned { sums: [], folders: [] }
+    let dents = std.bytes.Bytes.new()
+    let names = std.bytes.Bytes.new()
+    let items: Vec<walk.RawDirItem> = []
+    let cfg = walk.RawListConfig { scan_ignore_dots: false, sort_entries: false, want_meta: true }
+    let st = std.sys.zero_stat()
+    let end = if from + FOLDERS_PER_JOB < folders.len { from + FOLDERS_PER_JOB } else { folders.len }
+    for i in from..end {
+        let base: [u8] = folders[i].path.view_of()
+        let owner = folders[i].owner
+        let total: u64 = 0
+        let _ = try {
+            let dir = std.os.DirFd.open_path_bytes(base, false)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let _ = walk.list_dir_raw(dir, cfg, |_name: [u8]| -> bool { true }, mut dents, mut names, mut items)?
+            for item in items {
+                let is_dir = item.kind is .Dir
+                if item.meta.present {
+                    total += item.meta.disk
+                } else {
+                    let ok = try {
+                        dir.fstatat_in(names, item.off.to_u64(), item.len.to_u64(), mut st, std.os.AT_SYMLINK_NOFOLLOW)?
+                        true
+                    } catch { std.os.Errno { .. } => false }
+                    if ok { total += blocks(st) }
+                }
+                if is_dir {
+                    let path = std.bytes.Bytes.with_capacity(base.len + item.len.to_u64() + 1)
+                    path.push_bytes(base)
+                    if base.len > 0 && base[base.len - 1] != '/' { path.push_byte('/') }
+                    path.push_bytes(names.view_range(item.off.to_u64(), item.off.to_u64() + item.len.to_u64()))
+                    out.folders.push(Folder { owner, path })
+                }
+            }
+            true
+        } catch { std.os.Errno { .. } => false }
+        out.sums.push((owner, total))
+    }
+    out
+}
+
+pub fn on_disk_all(paths: Vec<str>) -> Vec<u64> needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let sizes: Vec<u64> = []
+    let level: Vec<Folder> = []
+    for i in 0..paths.len() {
+        let st = try { lstat(paths[i])? } catch {
+            std.os.Errno { .. } => {
+                sizes.push(0)
+                continue
+            },
+        }
+        sizes.push(blocks(st))
+        if is_folder(st) {
+            let path = std.bytes.Bytes.new()
+            path.push_str(paths[i])
+            level.push(Folder { owner: i, path })
+        }
+    }
+    while !level.is_empty() {
+        let starts: Vec<u64> = []
+        let at: u64 = 0
+        while at < level.len() {
+            starts.push(at)
+            at += FOLDERS_PER_JOB
+        }
+        let found = std.tasks.par_map_dynamic(starts.view_of(), 1, |from: u64| -> Scanned { scan(level.view_of(), from) })
+        let next: Vec<Folder> = []
+        for part in move found {
+            for pair in part.sums { sizes[pair.0] += pair.1 }
+            for f in move part.folders { next.push(f) }
+        }
+        level = next
+    }
+    sizes
+}
+
+pub fn on_disk(path: str) -> u64 needs { std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    on_disk_all([path.clone()])[0]
+}

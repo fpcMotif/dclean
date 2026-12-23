@@ -1,0 +1,102 @@
+namespace dclean
+
+pub enum Verdict {
+    Allow,
+    Missing,
+    Deny { why: str },
+}
+
+@derive(Copy)
+priv struct Root {
+    id: Ident,
+    depth: u64,
+}
+
+pub struct Guard {
+    home: Option<Ident>,
+    roots: Vec<Root>,
+    protect_paths: Vec<str>,
+    protect_idents: Vec<Ident>,
+    min_depth: u64,
+}
+
+priv fn ident_of(path: str) -> Option<Ident> needs { std.os.Libc } {
+    let .Some(st) = follow(path) else { return .None }
+    .Some(ident(st))
+}
+
+priv fn root_of(path: str) -> Option<Root> needs { std.os.Libc, std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => return .None }
+    let .Some(id) = ident_of(resolved) else { return .None }
+    .Some(Root { id, depth: parts(resolved).len() })
+}
+
+pub fn Guard.of(home: str, safety: Safety) -> Guard needs { std.os.Libc, std.sys.Fs } {
+    let roots: Vec<Root> = []
+    for r in safety.roots {
+        if root_of(r) is .Some(root) { roots.push(root) }
+    }
+    let protect_paths: Vec<str> = []
+    let protect_idents: Vec<Ident> = []
+    for p in safety.protect {
+        protect_paths.push(tidy(p))
+        if ident_of(p) is .Some(id) { protect_idents.push(id) }
+    }
+    Guard { home: ident_of(home), roots, protect_paths, protect_idents, min_depth: safety.min_depth_below_home }
+}
+
+priv fn lineage(resolved: str) -> Option<Vec<Ident>> needs { std.os.Libc } {
+    let out: Vec<Ident> = []
+    let at = resolved.clone()
+    loop {
+        let .Some(id) = ident_of(at) else { return .None }
+        out.push(id)
+        let .Some(up) = above(at) else { return .Some(out) }
+        at = up
+    }
+}
+
+priv fn depth_below(line: Vec<Ident>, home: Option<Ident>) -> Option<u64> {
+    let .Some(h) = home else { return .None }
+    for i in 0..line.len() {
+        if line[i] == h { return .Some(i) }
+    }
+    .None
+}
+
+priv fn inside(line: Vec<Ident>, roots: Vec<Root>) -> bool {
+    for r in roots {
+        if r.depth < line.len() && line[line.len() - 1 - r.depth] == r.id { return true }
+    }
+    false
+}
+
+pub fn Guard.check(g: Guard, path: str) -> Verdict needs { std.os.Libc, std.sys.Fs } {
+    if !path.starts_with("/") { return .Deny("not an absolute path") }
+    if climbs(path) { return .Deny("contains `..`") }
+    let st = try { lstat(path)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Missing }
+            let e = os_error(code)
+            return .Deny("cannot stat: $e")
+        },
+    }
+    if is_link(st) { return .Deny("is a symlink") }
+    let resolved = try { std.sys.Fs.resolve(path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            let e = io_error(std.sys.IoError { kind, path: at })
+            return .Deny("cannot canonicalize: $e")
+        },
+    }
+    let .Some(line) = lineage(resolved) else { return .Deny("cannot canonicalize: a parent folder is unreadable") }
+    if g.protect_paths.contains(tidy(path)) || g.protect_paths.contains(resolved) || g.protect_idents.contains(line[0]) {
+        return .Deny("protected path")
+    }
+    if depth_below(line, g.home) is .Some(depth) {
+        let least = g.min_depth
+        if depth < least { return .Deny("only $depth level(s) below home, minimum is $least") }
+    }
+    if !inside(line, g.roots) { return .Deny("outside every allowed root") }
+    if line.len() > 1 && line[0].dev != line[1].dev { return .Deny("is a mount point") }
+    .Allow
+}

@@ -5,7 +5,11 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const BIN: &str = env!("CARGO_BIN_EXE_dclean");
+fn bin() -> PathBuf {
+    std::env::var_os("DCLEAN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_dclean")))
+}
 
 struct Sandbox {
     _dir: tempfile::TempDir,
@@ -107,7 +111,7 @@ impl Sandbox {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(BIN)
+        Command::new(bin())
             .args(args)
             .arg("--manifest")
             .arg(&self.manifest)
@@ -354,7 +358,7 @@ paths = ["~/Documents"]
     )
     .unwrap();
 
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["apply", "--yes", "--json", "--manifest"])
         .arg(&evil)
         .env("HOME", &s.home)
@@ -406,7 +410,7 @@ fn an_unknown_task_id_is_an_error_not_a_silent_no_op() {
 #[test]
 fn apply_refuses_to_start_without_a_working_mover() {
     let s = Sandbox::build();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["apply", "--yes", "--manifest"])
         .arg(&s.manifest)
         .env("HOME", &s.home)
@@ -457,7 +461,7 @@ paths = ["~/Library/Caches/wechat"]
     .unwrap();
 
     let started = std::time::Instant::now();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["apply", "--yes", "--json", "--manifest"])
         .arg(&evil)
         .env("HOME", &s.home)
@@ -491,7 +495,7 @@ paths = ["~/Library/Caches/wechat"]
 fn doctor_and_list_run_against_the_built_in_manifest() {
     let dir = tempfile::tempdir().unwrap();
     for cmd in ["doctor", "list"] {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .arg(cmd)
             .env("HOME", dir.path())
             .output()
@@ -505,7 +509,7 @@ fn doctor_and_list_run_against_the_built_in_manifest() {
 fn init_writes_a_manifest_that_parses_back() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("init")
         .env("HOME", home)
         .output()
@@ -515,7 +519,7 @@ fn init_writes_a_manifest_that_parses_back() {
     assert!(written.exists());
 
     // A second init must not clobber without --force.
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("init")
         .env("HOME", home)
         .output()
@@ -524,7 +528,7 @@ fn init_writes_a_manifest_that_parses_back() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
 
     // And the written file is the one subsequently picked up.
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["list", "--json"])
         .env("HOME", home)
         .output()

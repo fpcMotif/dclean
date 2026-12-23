@@ -1,0 +1,324 @@
+namespace dclean
+
+const DEFAULT_TIMEOUT_SECS: u64 = 300
+
+@derive(Copy, Eq)
+pub enum Tier { Safe, Ask }
+
+pub fn tier_name(t: Tier) -> str {
+    match t {
+        .Safe => "safe",
+        .Ask => "ask",
+    }
+}
+
+pub enum Action {
+    Trash { paths: Vec<str> },
+    KeepLatest { pattern: str, keep: u64 },
+    Command { program: str, args: Vec<str>, cwd: Option<str>, measure: Option<str>, timeout_secs: u64 },
+    GitWorktreePrune { repos: Vec<str> },
+}
+
+pub fn kind_name(a: Action) -> str {
+    match a {
+        .Trash { .. } => "trash",
+        .KeepLatest { .. } => "keep_latest",
+        .Command { .. } => "command",
+        .GitWorktreePrune { .. } => "git_worktree_prune",
+    }
+}
+
+pub struct Task {
+    pub id: str,
+    pub desc: str,
+    pub tier: Tier,
+    pub enabled: bool,
+    pub note: Option<str>,
+    pub action: Action,
+}
+
+pub struct Safety {
+    pub roots: Vec<str>,
+    pub protect: Vec<str>,
+    pub min_depth_below_home: u64,
+}
+
+pub struct Manifest {
+    pub safety: Safety,
+    pub tasks: Vec<Task>,
+}
+
+const ROOT_KEYS: [str; 2] = ["safety", "task"]
+const SAFETY_KEYS: [str; 3] = ["roots", "protect", "min_depth_below_home"]
+const TASK_KEYS: [str; 15] = [
+    "id", "desc", "kind", "tier", "enabled", "note", "paths", "glob", "keep",
+    "program", "args", "cwd", "measure", "timeout_secs", "repos",
+]
+
+pub fn join(base: str, rest: str) -> str {
+    if rest.starts_with("/") { return rest.clone() }
+    if base.ends_with("/") { "$base$rest" } else { "$base/$rest" }
+}
+
+pub fn expand(raw: str, home: str) -> str fails { Fault } {
+    let path = if raw == "~" {
+        home.clone()
+    } else if raw.starts_with("~/") {
+        join(home, raw[2..raw.len()].clone())
+    } else {
+        raw.clone()
+    }
+    if !path.starts_with("/") {
+        let shown = quoted(raw)
+        fail fault("path $shown is not absolute (use an absolute path or a leading ~/)")
+    }
+    path
+}
+
+priv fn expand_all(raw: Vec<str>, home: str) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    for r in raw { out.push(expand(r, home)?) }
+    out
+}
+
+priv fn expand_some(raw: Option<str>, home: str) -> Option<str> fails { Fault } {
+    let .Some(r) = raw else { return .None }
+    .Some(expand(r, home)?)
+}
+
+priv fn known_only(entries: Vec<toml.Entry>, known: [str], place: str) fails { Fault } {
+    for e in entries {
+        let found = false
+        for k in known {
+            if k == e.key { found = true }
+        }
+        if !found {
+            let key = e.key.clone()
+            fail fault("unknown field `$key` in $place")
+        }
+    }
+}
+
+priv fn wrong(key: str, want: str, place: str) -> Fault {
+    fault("`$key` in $place must be $want")
+}
+
+priv fn text_at(t: toml.Value, key: str, place: str) -> Option<str> fails { Fault } {
+    let .Some(v) = t.get(key) else { return .None }
+    match v {
+        .Str(s) => .Some(s.clone()),
+        _ => fail wrong(key, "a string", place),
+    }
+}
+
+priv fn need_text(t: toml.Value, key: str, place: str) -> str fails { Fault } {
+    let .Some(s) = text_at(t, key, place)? else { fail fault("missing field `$key` in $place") }
+    s
+}
+
+priv fn texts_at(t: toml.Value, key: str, place: str) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    let .Some(v) = t.get(key) else { return out }
+    match v {
+        .Array(items) => {
+            for item in items {
+                match item {
+                    .Str(s) => out.push(s.clone()),
+                    _ => fail wrong(key, "a list of strings", place),
+                }
+            }
+        },
+        _ => fail wrong(key, "a list of strings", place),
+    }
+    out
+}
+
+priv fn count_at(t: toml.Value, key: str, place: str) -> Option<u64> fails { Fault } {
+    let .Some(v) = t.get(key) else { return .None }
+    match v {
+        .Int(n) if n >= 0 => .Some(n.to_u64()),
+        _ => fail wrong(key, "a whole number, zero or more", place),
+    }
+}
+
+priv fn flag_at(t: toml.Value, key: str, fallback: bool, place: str) -> bool fails { Fault } {
+    let .Some(v) = t.get(key) else { return fallback }
+    match v {
+        .Bool(b) => b,
+        _ => fail wrong(key, "true or false", place),
+    }
+}
+
+priv struct RawTask {
+    id: str,
+    desc: str,
+    kind: str,
+    tier: str,
+    enabled: bool,
+    note: Option<str>,
+    paths: Vec<str>,
+    glob: Option<str>,
+    keep: Option<u64>,
+    program: Option<str>,
+    args: Vec<str>,
+    cwd: Option<str>,
+    measure: Option<str>,
+    timeout_secs: Option<u64>,
+    repos: Vec<str>,
+}
+
+priv struct RawManifest {
+    roots: Vec<str>,
+    protect: Vec<str>,
+    depth: u64,
+    tasks: Vec<RawTask>,
+}
+
+priv fn read_task(t: toml.Value) -> RawTask fails { Fault } {
+    let place = "[[task]]"
+    match t {
+        .Table(entries) => known_only(entries, TASK_KEYS, place)?,
+        _ => fail fault("`task` must be a list of tables"),
+    }
+    RawTask {
+        id: need_text(t, "id", place)?,
+        desc: need_text(t, "desc", place)?,
+        kind: need_text(t, "kind", place)?,
+        tier: text_at(t, "tier", place)? ?? "safe",
+        enabled: flag_at(t, "enabled", true, place)?,
+        note: text_at(t, "note", place)?,
+        paths: texts_at(t, "paths", place)?,
+        glob: text_at(t, "glob", place)?,
+        keep: count_at(t, "keep", place)?,
+        program: text_at(t, "program", place)?,
+        args: texts_at(t, "args", place)?,
+        cwd: text_at(t, "cwd", place)?,
+        measure: text_at(t, "measure", place)?,
+        timeout_secs: count_at(t, "timeout_secs", place)?,
+        repos: texts_at(t, "repos", place)?,
+    }
+}
+
+priv fn action_of(t: RawTask, ctx: str, home: str) -> Action fails { Fault } {
+    if t.kind == "trash" {
+        if t.paths.is_empty() { fail fault("$ctx: kind=\"trash\" requires a non-empty `paths`") }
+        let paths = try { expand_all(t.paths, home)? } catch { Fault { chain } => fail within(Fault { chain }, ctx) }
+        return .Trash { paths }
+    }
+    if t.kind == "keep_latest" {
+        let .Some(glob) = t.glob else { fail fault("$ctx: kind=\"keep_latest\" requires `glob`") }
+        let keep = t.keep ?? 1
+        if keep == 0 { fail fault("$ctx: `keep` must be >= 1 (use kind=\"trash\" to remove everything)") }
+        return .KeepLatest { pattern: expand(glob, home)?, keep }
+    }
+    if t.kind == "command" {
+        let .Some(program) = t.program else { fail fault("$ctx: kind=\"command\" requires `program`") }
+        return .Command {
+            program: program.clone(),
+            args: t.args.clone(),
+            cwd: expand_some(t.cwd, home)?,
+            measure: expand_some(t.measure, home)?,
+            timeout_secs: t.timeout_secs ?? DEFAULT_TIMEOUT_SECS,
+        }
+    }
+    if t.kind == "git_worktree_prune" {
+        if t.repos.is_empty() { fail fault("$ctx: kind=\"git_worktree_prune\" requires a non-empty `repos`") }
+        return .GitWorktreePrune { repos: expand_all(t.repos, home)? }
+    }
+    let kind = quoted(t.kind)
+    fail fault("$ctx: unknown kind $kind")
+}
+
+priv fn tier_of(name: str, ctx: str) -> Tier fails { Fault } {
+    if name == "safe" { return .Safe }
+    if name == "ask" { return .Ask }
+    let shown = quoted(name)
+    fail within(fault("unknown tier $shown (expected \"safe\" or \"ask\")"), ctx)
+}
+
+priv fn compile(t: RawTask, home: str) -> Task fails { Fault } {
+    let shown = quoted(t.id)
+    let ctx = "task $shown"
+    let action = action_of(t, ctx, home)?
+    let tier = tier_of(t.tier, ctx)?
+    Task { id: t.id.clone(), desc: t.desc.clone(), tier, enabled: t.enabled, note: t.note.clone(), action }
+}
+
+priv fn default_roots(home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in [
+        "Library/Caches", "Library/Logs", "Library/Developer", "Library/Application Support/Caches",
+        "Downloads", ".cache", ".npm", ".bun", ".cargo", ".rustup",
+    ] { out.push(join(home, r)) }
+    out
+}
+
+priv fn default_protect(home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in [
+        "Library", "Library/Caches", "Library/Developer", "Library/Application Support",
+        "Downloads", "Documents", "Desktop", "Movies", "Music", "Pictures",
+        ".cache", ".config", ".ssh", ".gnupg", ".cargo", ".rustup", ".npm", ".bun",
+    ] { out.push(join(home, r)) }
+    out.push(home.clone())
+    for r in ["/", "/System", "/Users", "/Applications", "/Library", "/usr", "/var", "/etc", "/opt"] {
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn read_toml(text: str) -> toml.Value fails { Fault } {
+    try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail fault("TOML parse error at line $line, column $col: $msg"),
+    }
+}
+
+priv fn read_raw(text: str) -> RawManifest fails { Fault } {
+    let doc = read_toml(text)?
+    match doc {
+        .Table(entries) => known_only(entries, ROOT_KEYS, "the manifest")?,
+        _ => (),
+    }
+    let raw = RawManifest { roots: [], protect: [], depth: 2, tasks: [] }
+    if doc.get("safety") is .Some(s) {
+        match s {
+            .Table(entries) => known_only(entries, SAFETY_KEYS, "[safety]")?,
+            _ => fail fault("`safety` must be a table"),
+        }
+        raw.roots = texts_at(s, "roots", "[safety]")?
+        raw.protect = texts_at(s, "protect", "[safety]")?
+        raw.depth = count_at(s, "min_depth_below_home", "[safety]")? ?? 2
+    }
+    if doc.get("task") is .Some(list) {
+        match list {
+            .Array(items) => {
+                for item in items { raw.tasks.push(read_task(item)?) }
+            },
+            _ => fail fault("`task` must be a list of tables"),
+        }
+    }
+    raw
+}
+
+pub fn parse(text: str, home: str) -> Manifest fails { Fault } {
+    let raw = try { read_raw(text)? } catch {
+        Fault { chain } => fail within(Fault { chain }, "parsing manifest TOML"),
+    }
+    let roots = if raw.roots.is_empty() { default_roots(home) } else { expand_all(raw.roots, home)? }
+    let protect = default_protect(home)
+    for p in raw.protect { protect.push(expand(p, home)?) }
+    for r in roots { protect.push(r.clone()) }
+
+    let tasks: Vec<Task> = []
+    for t in raw.tasks { tasks.push(compile(t, home)?) }
+    let seen: Set<str> = Set.new()
+    for t in tasks {
+        if !seen.insert(t.id.clone()) {
+            let shown = quoted(t.id)
+            fail fault("duplicate task id $shown")
+        }
+    }
+    Manifest { safety: Safety { roots, protect, min_depth_below_home: raw.depth }, tasks }
+}

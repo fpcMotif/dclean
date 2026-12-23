@@ -1,0 +1,7 @@
+Package {
+    name: "dclean"
+    version: "0.1.0"
+    entry: "dclean.main"
+    deps: [Dep { name: "toml", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    ffi: Ffi {}
+}

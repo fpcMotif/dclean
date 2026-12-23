@@ -1,0 +1,102 @@
+namespace dclean
+
+@derive(Copy, Eq)
+pub struct Ident {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+priv fn stat_with(path: str, flags: i32) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    let cwd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.sys.CStat, i32> = try { .Ok(cwd.fstatat_bytes(std.bytes.of_str(path), flags)?) } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let _ = std.os.DirFd.into_raw(move cwd)
+    match res {
+        .Ok(st) => st,
+        .Err(code) => fail std.os.Errno { code },
+    }
+}
+
+pub fn lstat(path: str) -> std.sys.CStat needs { std.os.Libc } fails { std.os.Errno } {
+    stat_with(path, std.os.AT_SYMLINK_NOFOLLOW)?
+}
+
+pub fn follow(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    try { .Some(stat_with(path, 0)?) } catch { std.os.Errno { .. } => .None }
+}
+
+pub fn ident(st: std.sys.CStat) -> Ident {
+    Ident { dev: std.sys.stat_dev(st), ino: std.sys.stat_ino(st) }
+}
+
+priv fn has_type(st: std.sys.CStat, want: u16) -> bool {
+    (std.sys.stat_mode(st) & 0xF000) == want
+}
+
+pub fn is_link(st: std.sys.CStat) -> bool { has_type(st, 0xA000) }
+
+pub fn is_folder(st: std.sys.CStat) -> bool { has_type(st, 0x4000) }
+
+pub fn is_file(path: str) -> bool needs { std.os.Libc } {
+    let .Some(st) = follow(path) else { return false }
+    has_type(st, 0x8000)
+}
+
+pub fn present(path: str) -> bool needs { std.os.Libc } { follow(path).is_some() }
+
+pub fn os_error(code: i32) -> str {
+    let text = std.os.Errno { code }.message()
+    "$text (os error $code)"
+}
+
+pub fn io_error(e: std.sys.IoError) -> str {
+    let code: i32 = match e.kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .Other { code } => code,
+        _ => return e.kind.message(),
+    }
+    os_error(code)
+}
+
+pub fn parts(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in path.split("/") {
+        if !p.is_empty() && p != "." { out.push(p.clone()) }
+    }
+    out
+}
+
+pub fn tidy(path: str) -> str {
+    let body = std.text.join(parts(path), "/")
+    if path.starts_with("/") { "/$body" } else { body }
+}
+
+pub fn climbs(path: str) -> bool {
+    parts(path).contains("..")
+}
+
+pub fn above(path: str) -> Option<str> {
+    let names = parts(path)
+    if names.is_empty() { return .None }
+    let _ = names.pop() ?? ""
+    let body = std.text.join(names, "/")
+    .Some("/$body")
+}
+
+pub fn which(program: str) -> Option<str> needs { std.os.Libc, std.sys.Env } {
+    if program.contains("/") {
+        return if is_file(program) { .Some(program.clone()) } else { .None }
+    }
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    for dir in path.split(":") {
+        let found = if dir.is_empty() { program.clone() } else { join(dir, program) }
+        if is_file(found) { return .Some(found) }
+    }
+    .None
+}

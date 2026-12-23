@@ -1,0 +1,16 @@
+namespace dclean
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.SystemProcess, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        try {
+            run(cli.parse<Args>(std.os.args())?)?
+        } catch {
+            cli.Usage { message, usage, code, kind } => cli.report(cli.Usage { message, usage, code, kind }),
+            Fault { chain } => {
+                std.sys.Stdio.eprintln(render(Fault { chain }).trim_end())
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,197 @@
+namespace dclean
+
+pub const DEFAULT_MANIFEST: str = r#"# dclean's built-in manifest.
+#
+# Deliberately generic: only caches that exist on a typical macOS developer
+# machine and that the owning tool regenerates on demand. Anything specific to
+# your machine — your repos, your Downloads, your simulators — belongs in your
+# own manifest:
+#
+#     dclean init          # writes this file to ~/.config/dclean/tasks.toml
+#     $EDITOR ~/.config/dclean/tasks.toml
+#
+# dclean prefers ~/.config/dclean/tasks.toml over this built-in whenever it
+# exists, so your edits are never overwritten by an upgrade.
+#
+# Every `command` task has a wall-clock ceiling (`timeout_secs`, default 300).
+# Past it the child is killed and the task reported as failed, so one wedged
+# command cannot stall the rest of the cleanup.
+
+[safety]
+# A path outside every root is refused no matter what a task claims. Add a root
+# only if you accept that its whole subtree becomes trashable.
+roots = [
+  "~/Library/Caches",
+  "~/Library/Logs",
+  "~/Library/Developer",
+  "~/.cache",
+  "~/.npm",
+  "~/.bun",
+  "~/.cargo",
+]
+min_depth_below_home = 2
+
+# ---------------------------------------------------------------------------
+# safe — regenerable build output and package-manager caches
+# ---------------------------------------------------------------------------
+
+[[task]]
+id = "xcode-deriveddata"
+tier = "safe"
+kind = "trash"
+desc = "Xcode DerivedData (indexes and build output)"
+note = "Xcode rebuilds this on next open; the first build afterwards is slower"
+paths = ["~/Library/Developer/Xcode/DerivedData"]
+
+[[task]]
+id = "npm-cache"
+tier = "safe"
+kind = "trash"
+desc = "npm content-addressable cache"
+note = "trashed directly rather than via `npm cache clean`, which is a no-op when `npm` is a shim for another package manager. npm recreates _cacache on demand."
+paths = ["~/.npm/_cacache"]
+
+[[task]]
+id = "bun-cache"
+tier = "safe"
+kind = "command"
+desc = "bun install cache"
+program = "bun"
+args = ["pm", "cache", "rm"]
+measure = "~/.bun/install/cache"
+
+[[task]]
+id = "uv-cache"
+tier = "safe"
+kind = "command"
+desc = "uv package cache"
+note = "uv waits on a cache lock held by any running uv process — an MCP server or tool started with `uvx` holds one for its whole lifetime. Stop those first, or this times out. `--force` would override the lock and break them, so it is deliberately not used."
+program = "uv"
+args = ["cache", "clean"]
+measure = "~/.cache/uv"
+timeout_secs = 60
+
+[[task]]
+id = "pip-cache"
+tier = "safe"
+kind = "trash"
+desc = "pip wheel and HTTP cache"
+paths = ["~/Library/Caches/pip"]
+
+[[task]]
+id = "yarn-cache"
+tier = "safe"
+kind = "trash"
+desc = "Yarn package cache"
+paths = ["~/Library/Caches/Yarn"]
+
+[[task]]
+id = "homebrew-cache"
+tier = "safe"
+kind = "command"
+desc = "Homebrew downloads and stale kegs"
+program = "brew"
+args = ["cleanup", "-s"]
+measure = "~/Library/Caches/Homebrew"
+
+[[task]]
+id = "playwright-chromium"
+tier = "safe"
+kind = "keep_latest"
+desc = "superseded Playwright Chromium builds"
+glob = "~/Library/Caches/ms-playwright/chromium-*"
+keep = 1
+
+[[task]]
+id = "playwright-headless-shell"
+tier = "safe"
+kind = "keep_latest"
+desc = "superseded Playwright headless shell builds"
+glob = "~/Library/Caches/ms-playwright/chromium_headless_shell-*"
+keep = 1
+
+[[task]]
+id = "playwright-firefox"
+tier = "safe"
+kind = "keep_latest"
+desc = "superseded Playwright Firefox builds"
+glob = "~/Library/Caches/ms-playwright/firefox-*"
+keep = 1
+
+[[task]]
+id = "playwright-webkit"
+tier = "safe"
+kind = "keep_latest"
+desc = "superseded Playwright WebKit builds"
+glob = "~/Library/Caches/ms-playwright/webkit-*"
+keep = 1
+
+[[task]]
+id = "cargo-registry"
+tier = "safe"
+kind = "command"
+enabled = false
+desc = "cargo registry sources and superseded crate archives"
+note = "needs `cargo install cargo-cache`; enable once installed"
+program = "cargo-cache"
+args = ["--autoclean"]
+measure = "~/.cargo/registry"
+
+# ---------------------------------------------------------------------------
+# ask — real data, regenerable only at a cost. Opt in with `--tier ask`.
+# ---------------------------------------------------------------------------
+
+[[task]]
+id = "sim-delete-unavailable"
+tier = "ask"
+kind = "command"
+desc = "iOS simulators whose runtime is no longer installed"
+note = "surgical: leaves every simulator you can still boot. Prefer this over trashing CoreSimulator/Devices wholesale, which destroys all of them."
+program = "xcrun"
+args = ["simctl", "delete", "unavailable"]
+measure = "~/Library/Developer/CoreSimulator/Devices"
+
+[[task]]
+id = "ios-device-support"
+tier = "ask"
+kind = "trash"
+desc = "Xcode iOS DeviceSupport symbol caches"
+note = "re-extracted from the device the next time you attach it, which takes several minutes per OS version"
+paths = ["~/Library/Developer/Xcode/iOS DeviceSupport"]
+
+[[task]]
+id = "sim-erase-all"
+tier = "ask"
+kind = "command"
+enabled = false
+desc = "wipe app data from every iOS simulator, keeping the devices"
+note = "destroys installed simulator apps and their state; enable deliberately"
+program = "xcrun"
+args = ["simctl", "erase", "all"]
+measure = "~/Library/Developer/CoreSimulator/Devices"
+
+# ---------------------------------------------------------------------------
+# Machine-specific tasks belong in your own manifest. Some shapes to copy:
+#
+#   [[task]]                          # reclaim a Rust build directory
+#   id = "myproject-target"
+#   kind = "command"
+#   program = "cargo"
+#   args = ["clean"]
+#   cwd = "~/src/myproject"
+#   measure = "~/src/myproject/target"
+#
+#   [[task]]                          # drop worktree records git has orphaned
+#   id = "worktrees"
+#   kind = "git_worktree_prune"
+#   repos = ["~/src/myproject", "~/src/other"]
+#
+#   [[task]]                          # installers you can always re-download
+#   id = "installers"
+#   tier = "ask"
+#   kind = "trash"
+#   paths = ["~/Downloads/SomeApp-1.2.3.dmg"]
+#
+# Remember to add any new location to `roots` above, or it will be refused.
+# ---------------------------------------------------------------------------
+"#

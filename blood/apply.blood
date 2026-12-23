@@ -1,0 +1,138 @@
+namespace dclean
+
+const DEFAULT_MOVER: str = "/usr/bin/trash"
+const MOVE_BATCH: u64 = 64
+const NANOS: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+pub enum Status { Done, Skipped, Failed }
+
+pub fn status_name(s: Status) -> str {
+    match s {
+        .Done => "done",
+        .Skipped => "skip",
+        .Failed => "FAIL",
+    }
+}
+
+pub struct Outcome {
+    pub id: str,
+    pub status: Status,
+    pub reclaimed: u64,
+    pub message: str,
+}
+
+pub fn mover() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DCLEAN_TRASH_BIN") ?? DEFAULT_MOVER
+}
+
+priv fn less(before: u64, after: u64) -> u64 {
+    if before > after { before - after } else { 0 }
+}
+
+priv fn run_one(cmd: std.sys.Command) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    try {
+        let outs = std.sys.run_batch([cmd.clone()], 1)?
+        .Ok(outs[0].clone())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(io_error(std.sys.IoError { kind, path })),
+    }
+}
+
+priv fn verdict(id: str, reclaimed: u64, errors: Vec<str>, good: str) -> Outcome {
+    if errors.is_empty() {
+        Outcome { id: id.clone(), status: .Done, reclaimed, message: good.clone() }
+    } else {
+        Outcome { id: id.clone(), status: .Failed, reclaimed, message: std.text.join(errors, "; ") }
+    }
+}
+
+priv fn move_all(id: str, targets: Vec<str>, sizes: Vec<u64>) -> Outcome needs { std.sys.Env, std.sys.Process } {
+    let reclaimed: u64 = 0
+    let errors: Vec<str> = []
+    let from: u64 = 0
+    while from < targets.len() {
+        let end = if from + MOVE_BATCH < targets.len() { from + MOVE_BATCH } else { targets.len() }
+        let cmd = std.sys.command(mover())
+        for i in from..end { std.sys.arg(mut cmd, targets[i]) }
+        match run_one(cmd) {
+            .Ok(out) => {
+                if succeeded(out) {
+                    for i in from..end { reclaimed += sizes[i] }
+                } else {
+                    errors.push(first_line(out.stderr))
+                }
+            },
+            .Err(e) => errors.push(e.clone()),
+        }
+        from = end
+    }
+    let n = targets.len()
+    verdict(id, reclaimed, errors, "$n item(s) trashed")
+}
+
+priv fn budget(secs: u64) -> u64 {
+    if secs == 0 { return 1 }
+    if secs > std.u64.MAX / NANOS { return std.u64.MAX }
+    secs * NANOS
+}
+
+priv fn timeout_text(secs: u64, stderr: str) -> str {
+    let line = first_line(stderr)
+    if line == "(no output)" { return "timed out after ${secs}s and was killed" }
+    "timed out after ${secs}s and was killed: $line"
+}
+
+priv fn run_task(id: str, program: str, args: Vec<str>, cwd: Option<str>, measure: Option<str>, before: u64, secs: u64) -> Outcome needs { std.os.Libc, std.sys.Process, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    if cwd is .Some(dir) { std.sys.in_dir(mut cmd, dir) }
+    std.sys.timeout(mut cmd, budget(secs))
+    match run_one(cmd) {
+        .Err(e) => Outcome { id: id.clone(), status: .Failed, reclaimed: 0, message: e.clone() },
+        .Ok(out) => {
+            let reclaimed: u64 = 0
+            if measure is .Some(m) { reclaimed = less(before, on_disk(m)) }
+            if out.timed_out {
+                return Outcome { id: id.clone(), status: .Failed, reclaimed, message: timeout_text(secs, out.stderr) }
+            }
+            if succeeded(out) { return Outcome { id: id.clone(), status: .Done, reclaimed, message: "" } }
+            Outcome { id: id.clone(), status: .Failed, reclaimed, message: first_line(out.stderr) }
+        },
+    }
+}
+
+priv fn prune_all(id: str, repos: Vec<Repo>, sizes: Vec<u64>) -> Outcome needs { std.os.Libc, std.sys.Env, std.sys.Process, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let reclaimed: u64 = 0
+    let pruned: u64 = 0
+    let errors: Vec<str> = []
+    for i in 0..repos.len() {
+        if repos[i].prunable == 0 { continue }
+        match run_one(git_prune(repos[i].path, false)) {
+            .Ok(out) => {
+                if succeeded(out) {
+                    pruned += repos[i].prunable
+                    reclaimed += less(sizes[i], on_disk(records_dir(repos[i].path)))
+                } else {
+                    errors.push(first_line(out.stderr))
+                }
+            },
+            .Err(e) => errors.push(e.clone()),
+        }
+    }
+    verdict(id, reclaimed, errors, "$pruned worktree record(s) pruned")
+}
+
+pub fn carry_out(item: Item) -> Outcome needs { std.os.Libc, std.sys.Env, std.sys.Process, walk.DarwinBulkSys, std.tasks.Tasks } {
+    if item.blocked() is .Some(why) {
+        return Outcome { id: item.id.clone(), status: .Skipped, reclaimed: 0, message: why }
+    }
+    match item.detail {
+        .Trash { targets, .. } => move_all(item.id, targets, item.sizes),
+        .Command { program, resolved, args, cwd, measure, timeout_secs, .. } => {
+            let before: u64 = if measure.is_some() { item.sizes[0] } else { 0 }
+            run_task(item.id, resolved ?? program, args, cwd, measure, before, timeout_secs)
+        },
+        .Prune { repos } => prune_all(item.id, repos, item.sizes),
+    }
+}

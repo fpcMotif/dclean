@@ -1,0 +1,416 @@
+namespace dclean
+
+@derive(cli.Command)
+@cli.Command(
+    name: "dclean",
+    about: "macOS disk cleanup that plans before it acts and trashes instead of deleting",
+    version: "dclean 0.1.0",
+    after_help: "Commands:\n  plan    Show what would be reclaimed. Touches nothing. (default)\n  apply   Execute the plan.\n  list    List every task in the manifest.\n  doctor  Check that required tools and paths are present.\n  init    Write the built-in manifest to ~/.config/dclean/tasks.toml for editing.\n",
+)
+pub struct Args {
+    @cli.Command(positional: true, value_name: "COMMAND", help: "plan, apply, list, doctor or init")
+    command: Option<str>,
+    @cli.Command(value_name: "FILE", help: "Manifest to use (default: ~/.config/dclean/tasks.toml, else built-in)")
+    manifest: Option<str>,
+    @cli.Command(delimiter: ",", value_name: "TIER", help: "Tiers to include, safe or ask (default: safe)")
+    tier: Vec<str>,
+    @cli.Command(delimiter: ",", value_name: "ID", help: "Run only these task ids")
+    only: Vec<str>,
+    @cli.Command(delimiter: ",", value_name: "ID", help: "Exclude these task ids")
+    skip: Vec<str>,
+    @cli.Command(help: "Include tasks marked enabled = false")
+    include_disabled: bool,
+    @cli.Command(help: "Emit machine-readable JSON")
+    json: bool,
+    @cli.Command(short: "y", help: "With apply: do not prompt for confirmation")
+    yes: bool,
+    @cli.Command(help: "With init: overwrite an existing manifest")
+    force: bool,
+}
+
+@derive(Copy, Eq)
+priv enum Verb { Plan, Apply, List, Doctor, Init }
+
+priv fn verb_of(a: Args) -> Verb fails { cli.Usage } {
+    let name = a.command ?? "plan"
+    let verb: Verb = if name == "plan" {
+        .Plan
+    } else if name == "apply" {
+        .Apply
+    } else if name == "list" {
+        .List
+    } else if name == "doctor" {
+        .Doctor
+    } else if name == "init" {
+        .Init
+    } else {
+        fail cli.refuse("error: unrecognized subcommand '$name'")
+    }
+    if a.yes && verb != .Apply { fail cli.refuse("error: --yes only works with apply") }
+    if a.force && verb != .Init { fail cli.refuse("error: --force only works with init") }
+    verb
+}
+
+priv fn tiers_of(a: Args) -> Vec<Tier> fails { cli.Usage } {
+    if a.tier.is_empty() { return [.Safe] }
+    let out: Vec<Tier> = []
+    for name in a.tier {
+        if name == "safe" {
+            out.push(.Safe)
+        } else if name == "ask" {
+            out.push(.Ask)
+        } else {
+            fail cli.refuse("error: invalid value '$name' for '--tier <TIER>': expected safe or ask")
+        }
+    }
+    out
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv struct Source {
+    text: str,
+    name: str,
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: at } => fail fault(io_error(std.sys.IoError { kind, path: at })),
+        std.Malformed { .. } => fail fault("stream did not contain valid UTF-8"),
+    }
+}
+
+priv fn load(explicit: Option<str>, home: str) -> Source needs { std.sys.Fs, std.os.Libc } fails { Fault } {
+    if explicit is .Some(path) {
+        let text = try { read_file(path)? } catch {
+            Fault { chain } => fail within(Fault { chain }, "reading manifest $path"),
+        }
+        return Source { text, name: path.clone() }
+    }
+    let user = join(home, ".config/dclean/tasks.toml")
+    if present(user) { return Source { text: read_file(user)?, name: user } }
+    Source { text: DEFAULT_MANIFEST, name: "<built-in>" }
+}
+
+priv fn select(m: Manifest, a: Args, tiers: Vec<Tier>) -> Vec<u64> fails { Fault } {
+    let known: Set<str> = Set.new()
+    for t in m.tasks { let _ = known.insert(t.id.clone()) }
+    for ids in [a.only.clone(), a.skip.clone()] {
+        for id in ids {
+            if !known.contains(id) {
+                let shown = quoted(id)
+                fail fault("no task with id $shown")
+            }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..m.tasks.len() {
+        let id = m.tasks[i].id.clone()
+        let wanted = if a.only.is_empty() { tiers.contains(m.tasks[i].tier) } else { a.only.contains(id) }
+        if wanted && (a.include_disabled || m.tasks[i].enabled) && !a.skip.contains(id) { out.push(i) }
+    }
+    out
+}
+
+priv fn row(label: str, bytes: str, rest: str) -> str {
+    let cell = pad_left(bytes, 10)
+    "    $label $cell  $rest\n"
+}
+
+priv fn detail_text(item: Item) -> str {
+    let out = ""
+    match item.detail {
+        .Trash { targets, denied, missing } => {
+            for i in 0..targets.len() { out.push(row("trash", human(item.sizes[i]), targets[i])) }
+            for d in denied {
+                let path = d.path.clone()
+                let why = d.why.clone()
+                out.push(row("DENY ", "", "$path — $why"))
+            }
+            if missing > 0 { out.push("    gone  $missing path(s) already absent\n") }
+        },
+        .Command { program, args, cwd, measure, .. } => {
+            let words = std.text.join(args, " ")
+            out.push("    run   $program $words")
+            if cwd is .Some(dir) { out.push(" (in $dir)") }
+            out.push("\n")
+            if measure is .Some(m) { out.push(row("watch", human(item.sizes[0]), m)) }
+        },
+        .Prune { repos } => {
+            for r in repos {
+                let path = r.path.clone()
+                let n = r.prunable
+                if r.error is .Some(e) {
+                    out.push("    ERR   $path — $e\n")
+                } else if n == 0 {
+                    out.push("    clean $path\n")
+                } else {
+                    out.push("    prune $path ($n record(s))\n")
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn item_text(item: Item) -> str {
+    let actionable = item.actionable()
+    let estimate = match item.estimate() {
+        .Some(n) => if actionable { human(n) } else { "-" },
+        .None => "?",
+    }
+    let mark = if actionable { "•" } else { " " }
+    let id = pad_right(item.id, 28)
+    let cell = pad_left(estimate, 10)
+    let desc = item.desc.clone()
+    let out = "$mark $id $cell  $desc\n"
+    if item.note is .Some(note) { out.push("    note: $note\n") }
+    if item.blocked() is .Some(why) { out.push("    skip: $why\n") }
+    out.push(detail_text(item))
+    out.push("\n")
+    out
+}
+
+priv fn plan_text(p: Plan, source: str) -> str {
+    let out = "manifest: $source\n\n"
+    for item in p.items { out.push(item_text(item)) }
+    let total = human(p.total())
+    out.push("estimated reclaim: $total\n")
+    out
+}
+
+@derive(std.Json)
+priv struct TargetJson {
+    bytes: u64,
+    path: str,
+}
+
+@derive(std.Json)
+priv struct ItemJson {
+    actionable: bool,
+    blocked: Option<str>,
+    desc: str,
+    estimate_bytes: Option<u64>,
+    id: str,
+    targets: Vec<TargetJson>,
+    tier: str,
+}
+
+@derive(std.Json)
+priv struct PlanJson {
+    items: Vec<ItemJson>,
+    total_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct OutcomeJson {
+    id: str,
+    message: str,
+    reclaimed_bytes: u64,
+    status: str,
+}
+
+@derive(std.Json)
+priv struct ReportJson {
+    outcomes: Vec<OutcomeJson>,
+    reclaimed_bytes: u64,
+}
+
+@derive(std.Json)
+priv struct TaskJson {
+    desc: str,
+    enabled: bool,
+    id: str,
+    kind: str,
+    tier: str,
+}
+
+priv fn targets_json(item: Item) -> Vec<TargetJson> {
+    let out: Vec<TargetJson> = []
+    match item.detail {
+        .Trash { targets, .. } => {
+            for i in 0..targets.len() { out.push(TargetJson { bytes: item.sizes[i], path: targets[i].clone() }) }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn plan_json(p: Plan) -> str {
+    let items: Vec<ItemJson> = []
+    for item in p.items {
+        items.push(ItemJson {
+            actionable: item.actionable(),
+            blocked: item.blocked(),
+            desc: item.desc.clone(),
+            estimate_bytes: item.estimate(),
+            id: item.id.clone(),
+            targets: targets_json(item),
+            tier: tier_name(item.tier),
+        })
+    }
+    std.json.encode_pretty(PlanJson { items, total_bytes: p.total() })
+}
+
+priv fn report_json(outs: Vec<Outcome>, reclaimed: u64) -> str {
+    let outcomes: Vec<OutcomeJson> = []
+    for o in outs {
+        outcomes.push(OutcomeJson { id: o.id.clone(), message: o.message.clone(), reclaimed_bytes: o.reclaimed, status: status_name(o.status) })
+    }
+    std.json.encode_pretty(ReportJson { outcomes, reclaimed_bytes: reclaimed })
+}
+
+priv fn confirmed(count: u64, bytes: u64) -> bool needs { std.sys.Stdio } fails { Fault } {
+    let size = human(bytes)
+    say("\nApply $count task(s), ~$size to the Trash? [y/N] ")
+    let line = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut line)? > 0 {
+            if std.bytes.find_byte(line.view_of(), 0, line.len(), '\n') < line.len() { break }
+        }
+    } catch { std.sys.IoError { kind, path } => fail fault(io_error(std.sys.IoError { kind, path })) }
+    let text = std.text.from_utf8_lossy(line.view_of())
+    let lines = text.lines()
+    if lines.is_empty() { return false }
+    let answer = lines[0].trim()
+    answer == "y" || answer == "Y" || answer == "yes"
+}
+
+priv fn outcome_text(o: Outcome) -> str {
+    let status = status_name(o.status)
+    let bytes = if o.reclaimed > 0 { pad_left(human(o.reclaimed), 10) } else { pad_left("", 10) }
+    let id = o.id.clone()
+    let message = if o.message.is_empty() { "" } else { "  ${o.message}" }
+    "[$status] $bytes  $id$message\n"
+}
+
+priv fn apply(m: Manifest, a: Args, home: str, source: str) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, walk.DarwinBulkSys, std.tasks.Tasks } fails { Fault, cli.Usage } {
+    let tool = mover()
+    if !is_file(tool) { fail fault("$tool not found; refusing to run without a trash mover") }
+    let plan = draw_up(m, home, select(m, a, tiers_of(a)?)?)
+    if !a.json { say(plan_text(plan, source)) }
+    let actionable: u64 = 0
+    for item in plan.items {
+        if item.actionable() { actionable += 1 }
+    }
+    if actionable > 0 && !a.yes && !confirmed(actionable, plan.total())? {
+        say("Aborted.\n")
+        return 0
+    }
+    if !a.json { say("\n== applying ==\n") }
+    let outs: Vec<Outcome> = []
+    let reclaimed: u64 = 0
+    let failed: u64 = 0
+    for item in plan.items {
+        let out = carry_out(item)
+        if !a.json { say(outcome_text(out)) }
+        reclaimed += out.reclaimed
+        if out.status == .Failed { failed += 1 }
+        outs.push(out)
+    }
+    if a.json {
+        let body = report_json(outs, reclaimed)
+        say("$body\n")
+    } else {
+        let total = human(reclaimed)
+        let held = human(on_disk(join(home, ".Trash")))
+        say("\n== result ==\n")
+        if actionable == 0 { say("nothing was actionable\n") }
+        say("reclaimed  $total\nfailed     $failed\n\n~/.Trash now holds $held.\n")
+        say("Those bytes are still on disk until you empty it in Finder.\nNothing here used `rm`; every item can be put back.\n")
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn list(m: Manifest, json: bool) needs { std.sys.Stdio } {
+    if json {
+        let rows: Vec<TaskJson> = []
+        for t in m.tasks {
+            rows.push(TaskJson { desc: t.desc.clone(), enabled: t.enabled, id: t.id.clone(), kind: kind_name(t.action), tier: tier_name(t.tier) })
+        }
+        let body = std.json.encode_pretty(rows)
+        say("$body\n")
+        return
+    }
+    let out = ""
+    for t in m.tasks {
+        let flag = if t.enabled { " " } else { "-" }
+        let id = pad_right(t.id, 28)
+        let tier = pad_right(tier_name(t.tier), 5)
+        let kind = pad_right(kind_name(t.action), 18)
+        let desc = t.desc.clone()
+        out.push("$flag $id $tier $kind $desc\n")
+        if t.note is .Some(note) { out.push("      $note\n") }
+    }
+    say(out)
+}
+
+priv fn doctor(m: Manifest, home: str, source: str) needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let tool = mover()
+    let state = if is_file(tool) { "ok" } else { "MISSING" }
+    let out = "manifest  $source\nhome      $home\ntrash     $tool $state\n\nroots allowed for trashing:\n"
+    for r in m.safety.roots {
+        let mark = if present(r) { "ok     " } else { "absent " }
+        out.push("  $mark $r\n")
+    }
+    out.push("\nprograms:\n")
+    let programs: Vec<str> = []
+    for t in m.tasks {
+        let name = match t.action {
+            .Command { program, .. } => program.clone(),
+            .GitWorktreePrune { .. } => "git",
+            _ => continue,
+        }
+        if !programs.contains(name) { programs.push(name) }
+    }
+    programs.sort()
+    for p in programs {
+        if which(p) is .Some(path) { out.push("  ok      $p -> $path\n") } else { out.push("  MISSING $p\n") }
+    }
+    say(out)
+}
+
+priv fn init(home: str, force: bool) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Fault } {
+    let dir = join(home, ".config/dclean")
+    let dest = join(dir, "tasks.toml")
+    if present(dest) && !force { fail fault("$dest already exists (use --force to overwrite)") }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(dest, DEFAULT_MANIFEST)?
+    } catch { std.sys.IoError { kind, path } => fail fault(io_error(std.sys.IoError { kind, path })) }
+    say("wrote $dest\n")
+}
+
+pub fn run(a: Args) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, walk.DarwinBulkSys, std.tasks.Tasks } fails { Fault, cli.Usage } {
+    let verb = verb_of(a)?
+    let tiers = tiers_of(a)?
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail fault("HOME is not set to an absolute path") }
+    let source = load(a.manifest, home)?
+    let name = source.name.clone()
+    let m = try { parse(source.text, home)? } catch {
+        Fault { chain } => fail within(Fault { chain }, "in manifest $name"),
+    }
+    match verb {
+        .Init => init(home, a.force)?,
+        .List => list(m, a.json),
+        .Doctor => doctor(m, home, name),
+        .Apply => return apply(m, a, home, name)?,
+        .Plan => {
+            let plan = draw_up(m, home, select(m, a, tiers)?)
+            if a.json {
+                let body = plan_json(plan)
+                say("$body\n")
+            } else {
+                say(plan_text(plan, name))
+                say("\nNothing was changed. Re-run with `apply` to execute.\n")
+            }
+        },
+    }
+    0
+}

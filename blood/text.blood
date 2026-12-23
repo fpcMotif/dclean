@@ -1,0 +1,94 @@
+namespace dclean
+
+pub struct Fault {
+    pub chain: Vec<str>,
+}
+
+pub fn fault(message: str) -> Fault {
+    Fault { chain: [message.clone()] }
+}
+
+pub fn within(cause: Fault, context: str) -> Fault {
+    let chain: Vec<str> = [context.clone()]
+    for line in cause.chain { chain.push(line.clone()) }
+    Fault { chain }
+}
+
+pub fn render(f: Fault) -> str {
+    let head = f.chain[0]
+    let out = "Error: $head\n"
+    if f.chain.len() == 1 { return out }
+    out.push("\nCaused by:\n")
+    for i in 1..f.chain.len() {
+        let line = f.chain[i]
+        if f.chain.len() == 2 {
+            out.push("    $line\n")
+        } else {
+            let n = i - 1
+            out.push("    $n: $line\n")
+        }
+    }
+    out
+}
+
+pub fn quoted(s: str) -> str {
+    let body = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"$body\""
+}
+
+priv fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+pub fn pad_left(s: str, cells: u64) -> str {
+    let out = ""
+    let have = width(s)
+    if have < cells {
+        for _i in 0..(cells - have) { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+pub fn pad_right(s: str, cells: u64) -> str {
+    let out = s.clone()
+    let have = width(s)
+    if have < cells {
+        for _i in 0..(cells - have) { out.push(" ") }
+    }
+    out
+}
+
+pub fn first_line(s: str) -> str {
+    for line in s.lines() {
+        if !line.trim().is_empty() { return line.trim().clone() }
+    }
+    "(no output)"
+}
+
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    let unit: u64 = 0
+    let shift: u64 = 10
+    while unit < 3 && (bytes >> shift) >= 1024 {
+        unit += 1
+        shift += 10
+    }
+    let one: u64 = 1
+    let size = one << shift
+    let whole = bytes >> shift
+    let scaled = (bytes & (size - 1)) * 10
+    let tenth = scaled >> shift
+    let rest = scaled & (size - 1)
+    let half = size >> 1
+    if rest > half || (rest == half && tenth % 2 == 1) { tenth += 1 }
+    if tenth == 10 {
+        whole += 1
+        tenth = 0
+    }
+    let name = units[unit]
+    "$whole.$tenth $name"
+}

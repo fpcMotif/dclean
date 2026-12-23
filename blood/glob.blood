@@ -1,0 +1,249 @@
+namespace dclean
+
+@derive(Copy)
+priv struct Span {
+    low: std.text.Char,
+    high: std.text.Char,
+}
+
+priv enum Piece {
+    One,
+    Many,
+    Deep,
+    Exact { c: std.text.Char },
+    Within { spans: Vec<Span> },
+    Except { spans: Vec<Span> },
+}
+
+priv struct Part {
+    text: str,
+    pieces: Vec<Piece>,
+    deep: bool,
+    wild: bool,
+}
+
+priv struct Step {
+    path: str,
+    at: u64,
+    folder: bool,
+    done: bool,
+}
+
+@derive(Copy)
+priv struct BadPattern {}
+
+priv fn letters(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in s.chars() { out.push(c) }
+    out
+}
+
+priv fn spans_of(cs: Vec<std.text.Char>, from: u64, to: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let i = from
+    while i < to {
+        if i + 3 <= to && cs[i + 1] == '-' {
+            out.push(Span { low: cs[i], high: cs[i + 2] })
+            i += 3
+        } else {
+            out.push(Span { low: cs[i], high: cs[i] })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn closing(cs: Vec<std.text.Char>, from: u64) -> Option<u64> {
+    for i in from..cs.len() {
+        if cs[i] == ']' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn part_of(text: str) -> Part fails { BadPattern } {
+    let cs = letters(text)
+    let part = Part { text: text.clone(), pieces: [], deep: false, wild: false }
+    let i: u64 = 0
+    while i < cs.len() {
+        if cs[i] == '?' {
+            part.wild = true
+            part.pieces.push(.One)
+            i += 1
+        } else if cs[i] == '*' {
+            part.wild = true
+            let from = i
+            while i < cs.len() && cs[i] == '*' { i += 1 }
+            let stars = i - from
+            if stars == 1 {
+                part.pieces.push(.Many)
+            } else if stars == 2 && cs.len() == 2 {
+                part.deep = true
+                part.pieces.push(.Deep)
+            } else {
+                fail BadPattern {}
+            }
+        } else if cs[i] == '[' {
+            part.wild = true
+            let negated = i + 1 < cs.len() && cs[i + 1] == '!'
+            let from = if negated { i + 2 } else { i + 1 }
+            let .Some(end) = closing(cs, from + 1) else { fail BadPattern {} }
+            let spans = spans_of(cs, from, end)
+            part.pieces.push(if negated { .Except { spans } } else { .Within { spans } })
+            i = end + 1
+        } else {
+            part.pieces.push(.Exact { c: cs[i] })
+            i += 1
+        }
+    }
+    part
+}
+
+priv fn covered(spans: Vec<Span>, c: std.text.Char) -> bool {
+    for s in spans {
+        if c >= s.low && c <= s.high { return true }
+    }
+    false
+}
+
+priv fn accepts(p: Piece, c: std.text.Char) -> bool {
+    match p {
+        .One => true,
+        .Many => true,
+        .Deep => true,
+        .Exact { c: want } => c == want,
+        .Within { spans } => covered(spans, c),
+        .Except { spans } => !covered(spans, c),
+    }
+}
+
+priv fn is_run(p: Piece) -> bool {
+    match p {
+        .Many => true,
+        .Deep => true,
+        _ => false,
+    }
+}
+
+priv fn fits(part: Part, name: str) -> bool {
+    let cs = letters(name)
+    let p: u64 = 0
+    let c: u64 = 0
+    let retry: Option<(u64, u64)> = .None
+    while c < cs.len() {
+        if p < part.pieces.len() && is_run(part.pieces[p]) {
+            retry = .Some((p, c))
+            p += 1
+        } else if p < part.pieces.len() && accepts(part.pieces[p], cs[c]) {
+            p += 1
+            c += 1
+        } else {
+            let .Some(back) = retry else { return false }
+            retry = .Some((back.0, back.1 + 1))
+            p = back.0 + 1
+            c = back.1 + 1
+        }
+    }
+    while p < part.pieces.len() && is_run(part.pieces[p]) { p += 1 }
+    p == part.pieces.len()
+}
+
+priv fn open_folder(path: str) -> bool needs { std.os.Libc } {
+    let .Some(st) = follow(path) else { return false }
+    is_folder(st)
+}
+
+priv fn exists_at(path: str) -> bool needs { std.os.Libc } {
+    if present(path) { return true }
+    try {
+        let _ = lstat(path)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn enqueue(mut todo: Vec<Step>, parts: Vec<Part>, at: u64, path: str) needs { std.os.Libc, std.sys.Fs } {
+    let folder = open_folder(path)
+    if at + 1 == parts.len() {
+        todo.push(Step { path: path.clone(), at, folder, done: true })
+    } else {
+        spread(mut todo, parts, at + 1, path, folder)
+    }
+}
+
+priv fn spread(mut todo: Vec<Step>, parts: Vec<Part>, at: u64, path: str, folder: bool) needs { std.os.Libc, std.sys.Fs } {
+    if !parts[at].wild {
+        let name = parts[at].text.clone()
+        let next = join(path, name)
+        let dots = name == "." || name == ".."
+        if (dots && folder) || (!dots && exists_at(next)) { enqueue(mut todo, parts, at, next) }
+        return
+    }
+    if !folder { return }
+    let entries = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let child = join(path, e.name)
+        let is_dir = match e.kind {
+            .Dir => true,
+            .File => false,
+            _ => open_folder(child),
+        }
+        todo.push(Step { path: child, at, folder: is_dir, done: false })
+    }
+    if parts[at].text.starts_with(".") {
+        for special in [".", ".."] {
+            if fits(parts[at], special) { enqueue(mut todo, parts, at, join(path, special)) }
+        }
+    }
+}
+
+priv fn leaf(path: str) -> str {
+    let names = parts(path)
+    if names.is_empty() { "" } else { names[names.len() - 1].clone() }
+}
+
+priv fn split_pattern(pattern: str) -> Vec<Part> fails { BadPattern } {
+    let rest = pattern[1..pattern.len()].clone()
+    let names = rest.split("/")
+    let out: Vec<Part> = []
+    for i in 0..names.len() {
+        if i > 0 && i + 1 == names.len() && names[i].is_empty() { continue }
+        out.push(part_of(names[i])?)
+    }
+    out
+}
+
+pub fn matches(pattern: str) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let out: Vec<str> = []
+    let parts = try { split_pattern(pattern)? } catch { BadPattern { .. } => return out }
+    let folders_only = pattern.ends_with("/")
+    let last = parts.len() - 1
+    let todo: Vec<Step> = []
+    spread(mut todo, parts, 0, "/", true)
+    loop {
+        let step = try { todo.pop()? } catch { std.NotFound { .. } => break }
+        if step.done {
+            if !folders_only || step.folder { out.push(step.path.clone()) }
+            continue
+        }
+        let at = step.at
+        if parts[at].deep {
+            while at + 1 < parts.len() && parts[at + 1].deep { at += 1 }
+            if step.folder {
+                spread(mut todo, parts, at, step.path, true)
+                if at == last {
+                    out.push(step.path.clone())
+                    continue
+                }
+            } else if at == last {
+                continue
+            }
+            at += 1
+        }
+        if !fits(parts[at], leaf(step.path)) { continue }
+        if at < last {
+            spread(mut todo, parts, at + 1, step.path, step.folder)
+        } else if !folders_only || step.folder {
+            out.push(step.path.clone())
+        }
+    }
+    out
+}
