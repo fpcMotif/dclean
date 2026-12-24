@@ -1,0 +1,164 @@
+/// Turns tasks into exact targets. Nothing here can change the disk: `plan` holds no `Actions`.
+namespace dclean
+
+pub struct Target { pub path: str, pub bytes: u64 }
+pub struct Refusal { pub path: str, pub why: str }
+pub struct Repo { pub path: str, pub stale: Vec<str>, pub before: u64, pub error: Option<str> }
+
+pub enum Detail {
+    Trash { targets: Vec<Target>, denied: Vec<Refusal>, missing: Vec<str> },
+    Command { job: Job, resolved: Option<str>, cwd_missing: bool, measure: Option<str>, before: Option<u64> },
+    Prune { repos: Vec<Repo> },
+}
+
+pub struct Item { pub id: str, pub desc: str, pub tier: Tier, pub note: Option<str>, pub detail: Detail }
+
+/// Bytes this item should reclaim, or nothing when only running it can tell.
+pub fn Item.estimate(i: Item) -> Option<u64> {
+    let sum: u64 = 0
+    match i.detail {
+        .Trash { targets, .. } => { for t in targets { sum += t.bytes } }
+        .Command { before, .. } => { return before }
+        .Prune { repos } => { for r in repos { sum += r.before } }
+    }
+    .Some(sum)
+}
+
+/// Why applying this item would do nothing, if so.
+pub fn Item.blocked(i: Item) -> Option<str> {
+    match i.detail {
+        .Trash { targets, denied, .. } => {
+            if !targets.is_empty() { return .None }
+            if denied.is_empty() { .Some("nothing left to trash") } else { .Some("${denied.len()} path(s) refused by guardrails") }
+        }
+        .Command { job, resolved, cwd_missing, .. } => {
+            if resolved is .None { return .Some("`${job.program}` not on PATH") }
+            if cwd_missing { .Some("working directory ${job.cwd ?? ""} does not exist") } else { .None }
+        }
+        .Prune { repos } => {
+            for r in repos { if !r.stale.is_empty() { return .None } }
+            .Some("no prunable worktrees")
+        }
+    }
+}
+
+pub struct Plan { pub items: Vec<Item> }
+
+pub fn Plan.total(p: Plan) -> u64 {
+    let sum: u64 = 0
+    for i in p.items { if i.blocked() is .None { sum += i.estimate() ?? 0 } }
+    sum
+}
+
+/// `search` is the PATH to look programs up in.
+pub fn plan(m: Manifest, home: str, search: str, tasks: Vec<Task>) -> Plan needs { Probe, GitPreview, std.tasks.Tasks } {
+    let g = Guard.new(home, m.roots, m.protect, m.min_depth)
+    Plan { items: std.tasks.par_map(tasks) { t => resolve(t, g, search) } }
+}
+
+priv fn resolve(t: Task, g: Guard, search: str) -> Item needs { Probe, GitPreview, std.tasks.Tasks } {
+    let detail = match t.action {
+        .Trash { paths } => screen(paths, g),
+        .KeepLatest { pattern, keep } => screen(older_than_newest(pattern, keep), g),
+        .Command { job, measure } => Detail.Command {
+            job: job.clone(),
+            resolved: which(job.program, search),
+            cwd_missing: if job.cwd is .Some(c) { !leads_somewhere(c) } else { false },
+            measure: measure.clone(),
+            before: if measure is .Some(m) { .Some(on_disk(m)) } else { .None },
+        },
+        .GitWorktreePrune { repos } => Detail.Prune { repos: std.tasks.par_map(repos) { r => preview(r) } },
+    }
+    Item { id: t.id.clone(), desc: t.desc.clone(), tier: t.tier, note: t.note.clone(), detail }
+}
+
+priv fn screen(paths: Vec<str>, g: Guard) -> Detail needs { Probe, std.tasks.Tasks } {
+    let targets: Vec<Target> = []
+    let denied: Vec<Refusal> = []
+    let missing: Vec<str> = []
+    for p in paths {
+        match g.check(p) {
+            .Allow => targets.push(Target { path: p.clone(), bytes: on_disk(p) }),
+            .Missing => missing.push(p.clone()),
+            .Deny { why } => denied.push(Refusal { path: p.clone(), why: why.clone() }),
+        }
+    }
+    .Trash { targets, denied, missing }
+}
+
+priv struct Dated { path: str, at: i64 }
+
+/// Every match except the `keep` most recently changed.
+pub fn older_than_newest(pattern: str, keep: u64) -> Vec<str> needs { Probe } {
+    let found: Vec<Dated> = []
+    for p in matches(pattern) {
+        try { found.push(Dated { path: p.clone(), at: Probe.stat(p)?.modified.ns }) } catch { std.sys.IoError { .. } => {} }
+    }
+    found.sort_by { (a: Dated, b: Dated) -> Ordering => if a.at == b.at { a.path.cmp(b.path) } else { b.at.cmp(a.at) } }
+    let out: Vec<str> = []
+    for i in keep..std.num.max(found.len(), keep) { out.push(found[i].path.clone()) }
+    out
+}
+
+/// Paths that fit an absolute pattern, one folder level at a time. `*`, `?` and `[..]` match within
+/// a name, and a whole `**` matches any number of folders without following symlinks.
+pub fn matches(pattern: str) -> Vec<str> needs { Probe } {
+    let found: Vec<str> = ["/"]
+    for part in pattern.split("/") {
+        if part.is_empty() { continue }
+        let next: Vec<str> = []
+        for dir in found {
+            if part == "**" {
+                add_folders(dir, mut next)
+            } else if part.contains("*") || part.contains("?") || part.contains("[") {
+                let entries = Probe.list(dir) ?? []
+                // Braces and backslashes are ordinary characters in dclean's patterns.
+                let pat = part.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+                for e in entries {
+                    if walk.glob_at_bytes(pat, e.name, .Sensitive) { next.push(std.path.join(dir, e.name)) }
+                }
+            } else {
+                let p = std.path.join(dir, part)
+                if (try Probe.stat(p)).is_ok() { next.push(p) }
+            }
+        }
+        found = next
+    }
+    found
+}
+
+priv fn add_folders(dir: str, mut out: Vec<str>) needs { Probe } {
+    let todo: Vec<str> = [dir.clone()]
+    loop {
+        let d = todo.pop() catch { NotFound {} => break }
+        let entries = Probe.list(d) ?? []
+        for e in entries { if e.kind == .Dir { todo.push(std.path.join(d, e.name)) } }
+        out.push(d)
+    }
+}
+
+priv fn leads_somewhere(path: str) -> bool needs { Probe } { (try Probe.follow(path)).is_ok() }
+
+pub fn is_file(path: str) -> bool needs { Probe } {
+    try { Probe.follow(path)?.kind == .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// Finds a program without starting a shell.
+pub fn which(program: str, search: str) -> Option<str> needs { Probe } {
+    if program.contains("/") { return if is_file(program) { .Some(program.clone()) } else { .None } }
+    for dir in search.split(":") {
+        let p = if dir.is_empty() { program.clone() } else { std.path.join(dir, program) }
+        if is_file(p) { return .Some(p) }
+    }
+    .None
+}
+
+priv fn preview(repo: str) -> Repo needs { Probe, GitPreview, std.tasks.Tasks } {
+    if !leads_somewhere(std.path.join(repo, ".git")) {
+        return Repo { path: repo.clone(), stale: [], before: 0, error: .Some("not a git repository") }
+    }
+    let p = GitPreview.stale_worktrees(repo)
+    Repo { path: repo.clone(), stale: p.stale.clone(), before: on_disk(worktree_records(repo)), error: p.error.clone() }
+}
+
+pub fn worktree_records(repo: str) -> str { std.path.join(repo, ".git/worktrees") }

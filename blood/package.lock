@@ -1,0 +1,24 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "toml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:8544f6e7adf1b4ea304352f605ac062907ce7dd3cbe77fc09ad2acaf732c179c"
+      path: "pkg/toml"
+    }
+    LockedDep {
+      name: "walk"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.22"
+      commit: "0d07ddcf89721ce27cff19f8a346029fc0f28937"
+      hash: "blake3:14ec80639c2090879535b767baa20d2f0edaffce7158dc5f09e23c4c4adf6c3e"
+      path: "pkg/walk"
+      caps: [.Env, .Fs]
+      allow_ffi: true
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+namespace dclean
+
+fn wrong(args: Vec<str>) -> bool { (try Options.parse(args)).is_err() }
+
+test "options work before and after the command" {
+    assert Options.parse(["--only", "a", "apply", "-y", "--json"])? == Options { command: .Apply, only: ["a"], json: true, yes: true, tiers: [.Safe] }
+    assert Options.parse(["plan", "--tier=safe,ask"])?.tiers == [Tier.Safe, .Ask]
+}
+test "no command means plan, never apply" { assert Options.parse([])? == Options { tiers: [.Safe] } }
+test "a mistake in the command line is refused" {
+    for a in ["aply", "--yess", "--only", "--json=1", "--tier=yolo", "-y", "--force"] { assert wrong([a.clone()]) }
+    assert wrong(["plan", "apply"]) && wrong(["plan", "--yes"])
+}
+test "naming a task reaches past its tier, but not past an unknown id" {
+    let m = Manifest.parse(DEFAULT_MANIFEST, "/home/u")?
+    let one = select(m, Options.parse(["--only", "ios-device-support"])?)?
+    assert one.len() == 1 && one[0].tier == .Ask
+    for t in select(m, Options.parse([])?)? { assert t.tier == .Safe && t.enabled }
+    assert (try select(m, Options.parse(["--skip", "nope"])?)).is_err()
+}

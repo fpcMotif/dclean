@@ -1,0 +1,68 @@
+/// The task-file tests from ../src/manifest.rs.
+namespace dclean
+
+const HOME: str = "/Users/tester"
+
+fn parse(text: str) -> Manifest fails { Problem } { Manifest.parse(text, HOME)? }
+
+/// The message a broken task file gives.
+fn refusal(text: str) -> str {
+    try { let _ = parse(text)?; "ACCEPTED" } catch { Problem { message } => message }
+}
+
+/// One task with these extra lines.
+fn task(lines: str) -> str { "[[task]]\nid = \"a\"\ndesc = \"d\"\n$lines\n" }
+
+test "the shipped manifest parses" {
+    let m = parse(DEFAULT_MANIFEST)?
+    assert m.tasks.len() > 10
+    let found = false
+    for t in m.tasks {
+        if t.id == "xcode-deriveddata" { found = true }
+        // Nothing in it may name a path that exists only on the machine it was written on.
+        if t.action is .Trash { paths } { for p in paths { assert p.starts_with("$HOME/") } }
+        // A task shipped disabled has to explain itself.
+        assert t.enabled || t.note.is_some()
+        if t.id == "sim-erase-all" { assert t.tier == .Ask && !t.enabled }
+    }
+    assert found
+}
+test "expands a leading tilde" {
+    let m = parse(task("kind = \"trash\"\npaths = [\"~/Library/Caches/thing\", \"~\"]"))?
+    let .Trash { paths } = m.tasks[0].action else { assert false; return }
+    assert paths == ["$HOME/Library/Caches/thing", HOME]
+}
+test "rejects a relative path" {
+    assert refusal(task("kind = \"trash\"\npaths = [\"Library/Caches/thing\"]")).contains("not absolute")
+    // Another user's home is not ours to expand.
+    assert refusal(task("kind = \"trash\"\npaths = [\"~root/x\"]")).contains("not absolute")
+}
+test "rejects an unknown kind" { assert refusal(task("kind = \"nuke\"")).contains("unknown kind") }
+test "rejects a misspelled field instead of ignoring it" {
+    assert refusal(task("kind = \"trash\"\npath = [\"~/Library/Caches/thing\"]")).contains("unknown field `path`")
+    assert refusal("[safety]\nroot = [\"~/x\"]").contains("unknown field `root`")
+}
+test "rejects a field of the wrong type, even one this kind does not use" {
+    assert refusal(task("kind = \"trash\"\npaths = [\"~/a/b\"]\nkeep = \"2\"")).contains("`keep` must be")
+    assert refusal(task("kind = \"keep_latest\"\nglob = \"~/a/*\"\nkeep = -1")).contains("`keep` must be")
+}
+test "rejects duplicate task ids" {
+    let one = task("kind = \"trash\"\npaths = [\"~/Library/Caches/one\"]")
+    assert refusal("$one$one").contains("duplicate task id")
+}
+test "rejects keep_latest with keep zero" {
+    assert refusal(task("kind = \"keep_latest\"\nglob = \"~/Library/Caches/v-*\"\nkeep = 0")).contains("must be >= 1")
+}
+test "rejects an empty trash task" { assert refusal(task("kind = \"trash\"")).contains("non-empty") }
+test "rejects an unknown tier" {
+    assert refusal(task("kind = \"trash\"\ntier = \"yolo\"\npaths = [\"~/Library/Caches/thing\"]")).contains("unknown tier")
+}
+test "every declared root is protected from being trashed itself" {
+    let m = parse("[safety]\nroots = [\"~/src\", \"~/Library/Caches\"]")?
+    assert m.protect.contains("$HOME/src") && m.protect.contains("$HOME/Library/Caches")
+}
+test "protects home and its top level directories by default" {
+    let m = parse("")?
+    for p in ["", "/Documents", "/Library", "/Library/Caches", "/Downloads"] { assert m.protect.contains("$HOME$p") }
+    assert m.protect.contains("/")
+}

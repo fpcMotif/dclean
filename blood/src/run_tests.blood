@@ -1,0 +1,99 @@
+/// Planning and applying, with every outside effect replaced.
+namespace dclean
+
+const CACHE: str = "/home/u/Library/Caches"
+
+layer NoGit: GitPreview { fn stale_worktrees(_repo: str) -> Preview { Preview { stale: [], error: .None } } }
+
+/// Writes down what it was asked to do. Anything named `bad` fails.
+layer Recorder: Actions needs { std.sys.Fs } {
+    fn trash(paths: Vec<str>) fails { Failed } {
+        for p in paths { if p.ends_with("bad") { fail Failed { why: "exit 5" } } }
+        note("trash ${paths.len()}")
+    }
+    fn run(job: Job) fails { Failed } { note("run ${job.program}") }
+    fn prune_worktrees(repo: str) fails { Failed } { note("prune $repo") }
+}
+
+fn note(line: str) needs { std.sys.Fs } {
+    let old = std.sys.Fs.read_text("/log") ?? ""
+    try { std.sys.write_text("/log", "$old$line\n")? } catch { std.sys.IoError { .. } => assert false }
+}
+
+fn trash_item(id: str, paths: Vec<str>) -> Item {
+    let targets: Vec<Target> = []
+    for p in paths { targets.push(Target { path: p.clone(), bytes: 10 }) }
+    Item { id: id.clone(), desc: "", tier: .Safe, note: .None, detail: .Trash { targets, denied: [], missing: [] } }
+}
+
+test "one failed task does not stop the next" {
+    provide { std.sys.MemFs, Probe.Memory, Recorder, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let first = apply(trash_item("a", ["/x/bad"]))
+        let second = apply(trash_item("b", ["/x/good"]))
+        assert first.status == .Failed && first.reclaimed == 0 && first.message == "exit 5"
+        assert second.status == .Done && second.reclaimed == 10
+        assert std.sys.Fs.read_text("/log")? == "trash 1\n"
+    }
+}
+
+test "many paths go to the mover in batches of 64" {
+    provide { std.sys.MemFs, Probe.Memory, Recorder, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let paths: Vec<str> = []
+        for i in 0..130u64 { paths.push("/x/$i") }
+        assert apply(trash_item("a", paths)).reclaimed == 1300
+        assert std.sys.Fs.read_text("/log")? == "trash 64\ntrash 64\ntrash 2\n"
+    }
+}
+
+test "a task with nothing to do never reaches the mover" {
+    provide { std.sys.MemFs, Probe.Memory, Recorder, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        assert apply(trash_item("a", [])).status == .Skipped
+        assert !std.sys.Fs.exists("/log")?
+    }
+}
+
+test "a plan sizes allowed paths and reports the rest" {
+    provide { std.sys.MemFs, Probe.Memory, NoGit, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("$CACHE/app/inner")?
+        std.sys.write_text("$CACHE/app/inner/blob", "12345")?
+        std.sys.Fs.make_dir_all("/home/u/Documents")?
+        let m = Manifest.parse("""
+[safety]
+roots = ["~/Library/Caches"]
+[[task]]
+id = "mix"
+desc = "d"
+kind = "trash"
+paths = ["~/Library/Caches/app", "~/Library/Caches/gone", "~/Documents"]
+""", "/home/u")?
+        let p = plan(m, "/home/u", "", m.tasks)
+        let .Trash { targets, denied, missing } = p.items[0].detail else { assert false; return }
+        assert targets.len() == 1 && targets[0].bytes == 5
+        assert denied.len() == 1 && denied[0].path == "/home/u/Documents"
+        assert missing.len() == 1 && p.total() == 5
+    }
+}
+
+test "a pattern matches within one name, and braces are ordinary characters" {
+    provide { std.sys.MemFs, Probe.Memory } {
+        for d in ["v-1", "v-2", "v-2/v-3", "w-1", "{a,b}", "a", ".v-4"] { std.sys.Fs.make_dir_all("$CACHE/$d")? }
+        assert matches("$CACHE/v-*").len() == 2
+        assert matches("$CACHE/{a,b}*") == ["$CACHE/{a,b}"]
+        assert matches("$CACHE/**/v-3") == ["$CACHE/v-2/v-3"]
+        assert matches("$CACHE/none-*").is_empty()
+    }
+}
+
+test "keep_latest keeps the newest and never trashes when there are few" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Probe.Memory } {
+        for d in ["b", "a", "c"] { std.sys.Fs.make_dir_all("$CACHE/$d")? }
+        assert older_than_newest("$CACHE/*", 3).is_empty()
+        assert older_than_newest("$CACHE/*", 9).is_empty()
+        assert older_than_newest("$CACHE/*", 1).len() == 2
+    }
+}
+
+test "sizes read the way people write them" {
+    assert human(0) == "0 B" && human(1023) == "1023 B" && human(1024) == "1.0 KiB"
+    assert human(1536) == "1.5 KiB" && human(5_368_709_120) == "5.0 GiB"
+}

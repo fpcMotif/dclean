@@ -1,0 +1,278 @@
+/// The command line. This is the only file that connects the program to the real machine.
+namespace dclean
+
+const VERSION: str = "dclean 0.1.0 (Blood)"
+
+const HELP: str = """
+macOS disk cleanup that plans before it acts and trashes instead of deleting
+
+Usage: dclean [OPTIONS] [COMMAND]
+
+Commands:
+  plan    Show what would be reclaimed. Touches nothing. (default)
+  apply   Execute the plan (-y, --yes: do not prompt for confirmation)
+  list    List every task in the manifest
+  doctor  Check that required tools and paths are present
+  init    Write the built-in manifest to ~/.config/dclean/tasks.toml for editing (--force: overwrite)
+
+Options:
+      --manifest <FILE>   Manifest to use (default: ~/.config/dclean/tasks.toml, else built-in)
+      --tier <TIER>       Tiers to include: safe, ask (repeat or comma-separate) [default: safe]
+      --only <ID>         Run only these task ids
+      --skip <ID>         Exclude these task ids
+      --include-disabled  Include tasks marked `enabled = false`
+      --json              Emit machine-readable JSON
+  -h, --help              Print help
+  -V, --version           Print version
+"""
+
+@derive(Copy, Eq, Show)
+pub enum Command { Plan, Apply, List, Doctor, Init, Help, Version }
+
+@derive(Eq, Show)
+pub struct Options {
+    pub command: Command = .Plan,
+    pub manifest: Option<str> = .None,
+    pub tiers: Vec<Tier> = [],
+    pub only: Vec<str> = [],
+    pub skip: Vec<str> = [],
+    pub include_disabled: bool = false,
+    pub json: bool = false,
+    pub yes: bool = false,
+    pub force: bool = false,
+}
+
+/// The command line itself is wrong.
+pub struct BadUsage { pub message: str }
+
+/// Reads the arguments. Options may come before or after the command.
+pub fn Options.parse(args: Vec<str>) -> Options fails { BadUsage } {
+    let o = Options {}
+    let command: Option<Command> = .None
+    let at: u64 = 0
+    while at < args.len() {
+        let word = args[at].clone()
+        at += 1
+        let inline: Option<str> = .None
+        if word.starts_with("--") && word.contains("=") {
+            let cut = word.find("=") ?? 0
+            inline = .Some(word[cut + 1..word.len()].clone())
+            word = word[0..cut].clone()
+        }
+        match word {
+            "--manifest" | "--tier" | "--only" | "--skip" => {
+                if inline is .None {
+                    if at == args.len() { fail BadUsage { message: "a value is required for '$word'" } }
+                    inline = .Some(args[at].clone())
+                    at += 1
+                }
+                let value = inline ?? ""
+                if word == "--manifest" { o.manifest = .Some(value); continue }
+                for v in value.split(",") {
+                    match word {
+                        "--only" => o.only.push(v.clone()),
+                        "--skip" => o.skip.push(v.clone()),
+                        _ => o.tiers.push(Tier.parse(v) catch { Problem { message } => fail BadUsage { message } }),
+                    }
+                }
+                continue
+            }
+            _ => {}
+        }
+        if inline is .Some(_) { fail BadUsage { message: "unexpected value for '$word'" } }
+        match word {
+            "--include-disabled" => o.include_disabled = true,
+            "--json" => o.json = true,
+            "-h" | "--help" => { o.command = .Help; return o }
+            "-V" | "--version" => { o.command = .Version; return o }
+            "-y" | "--yes" => o.yes = true,
+            "--force" => o.force = true,
+            _ => {
+                let c: Command = match word {
+                    "plan" => .Plan,
+                    "apply" => .Apply,
+                    "list" => .List,
+                    "doctor" => .Doctor,
+                    "init" => .Init,
+                    "help" => .Help,
+                    _ => fail BadUsage { message: "unexpected argument '$word'" },
+                }
+                if command is .Some(_) { fail BadUsage { message: "unexpected argument '$word'" } }
+                command = .Some(c)
+            }
+        }
+    }
+    o.command = command ?? .Plan
+    if o.yes && o.command != .Apply { fail BadUsage { message: "unexpected argument '--yes'" } }
+    if o.force && o.command != .Init { fail BadUsage { message: "unexpected argument '--force'" } }
+    if o.tiers.is_empty() { o.tiers.push(.Safe) }
+    o
+}
+
+/// The tasks to run. An unknown id is an error, so a typo is never a silent no-op.
+pub fn select(m: Manifest, o: Options) -> Vec<Task> fails { Problem } {
+    for ids in [o.only.clone(), o.skip.clone()] {
+        for id in ids {
+            let known = false
+            for t in m.tasks { if t.id == id { known = true } }
+            if !known { fail Problem { message: "no task with id \"$id\"" } }
+        }
+    }
+    let picked: Vec<Task> = []
+    for t in m.tasks {
+        // Naming a task with --only reaches past its tier.
+        let wanted = if o.only.is_empty() { o.tiers.contains(t.tier) } else { o.only.contains(t.id) }
+        if wanted && !o.skip.contains(t.id) && (t.enabled || o.include_disabled) { picked.push(t.clone()) }
+    }
+    picked
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// Prints if anyone is still listening.
+priv fn tell(line: str) needs { std.sys.Stdio } { let _ = try say(line) }
+
+priv struct Machine { home: str, search: str, mover: str }
+priv struct Source { text: str, name: str }
+
+/// What the program itself holds. `plan` and `apply` each get less.
+priv bundle Machinery = {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, Probe, GitPreview, std.tasks.Tasks,
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let o = Options.parse(std.os.args()) catch {
+        BadUsage { message } => { std.sys.Stdio.eprintln("error: $message\n\nFor more information, try '--help'."); return 2 }
+    }
+    provide { std.os.Libc, Probe.Disk, GitPreview.Git, std.tasks.Tasks = std.tasks.PoolTasks } { report(o) }
+}
+
+priv fn report(o: Options) -> u8 needs { Machinery } {
+    try { run(o)? } catch {
+        Problem { message } => { std.sys.Stdio.eprintln("Error: $message"); 1 }
+        // Whoever read the output has stopped, as in `dclean list | head -1`.
+        std.sys.IoError { kind: .BrokenPipe, .. } => 0,
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("Error: $path: ${kind.message()}"); 1 }
+    }
+}
+
+priv fn run(o: Options) -> u8 needs { Machinery } fails { Problem, std.sys.IoError } {
+    if o.command == .Help { std.sys.Stdio.write_out(HELP)?; return 0 }
+    if o.command == .Version { say(VERSION)?; return 0 }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Problem { message: "HOME is not set to an absolute path" } }
+    let pc = Machine {
+        home,
+        search: std.sys.Env.var("PATH") ?? "",
+        mover: std.sys.Env.var("DCLEAN_TRASH_BIN") ?? "/usr/bin/trash",
+    }
+    let source = load(o, pc.home)?
+    let m = Manifest.parse(source.text, pc.home) catch { Problem { message } => fail Problem { message: "in manifest ${source.name}: $message" } }
+
+    match o.command {
+        .List => { show_list(m, o.json)?; 0 }
+        .Doctor => { doctor(m, pc, source.name)?; 0 }
+        .Init => { init(pc.home, o.force)?; 0 }
+        .Apply => {
+            if !is_file(pc.mover) { fail Problem { message: "${pc.mover} not found; refusing to run without a trash mover" } }
+            let p = plan(m, pc.home, pc.search, select(m, o)?)
+            provide { Actions.Live(pc.mover.clone()) } { carry_out(p, o, pc.home, source.name)? }
+        }
+        _ => {
+            let p = plan(m, pc.home, pc.search, select(m, o)?)
+            if o.json { say(plan_json(p))? } else {
+                show_plan(p, source.name)?
+                say("\nNothing was changed. Re-run with `apply` to execute.")?
+            }
+            0
+        }
+    }
+}
+
+priv fn load(o: Options, home: str) -> Source needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = if o.manifest is .Some(p) { p.clone() } else { std.path.join(home, ".config/dclean/tasks.toml") }
+    if o.manifest is .None && !std.sys.Fs.exists(path)? { return Source { text: DEFAULT_MANIFEST, name: "<built-in>" } }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "reading manifest $path: ${kind.message()}" },
+        std.Malformed { .. } => fail Problem { message: "reading manifest $path: not valid UTF-8" },
+    }
+    Source { text, name: path }
+}
+
+priv fn carry_out(p: Plan, o: Options, home: str, source: str) -> u8
+    needs { Actions, Probe, std.tasks.Tasks, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if !o.json { show_plan(p, source)? }
+    let ready: u64 = 0
+    for i in p.items { if i.blocked() is .None { ready += 1 } }
+    if ready > 0 && !o.yes && !confirm(ready, p.total())? { say("Aborted.")?; return 0 }
+
+    // From here on, work is under way: a closed output must not stop it halfway, so `tell` and not `say`.
+    // Every task goes through `apply`, even when none is ready, so the report accounts for them all.
+    if !o.json { tell("\n== applying ==") }
+    let outcomes: Vec<Outcome> = []
+    let reclaimed: u64 = 0
+    let failed: u64 = 0
+    for i in p.items {
+        let r = apply(i)
+        reclaimed += r.reclaimed
+        if r.status == .Failed { failed += 1 }
+        if !o.json {
+            let bytes = if r.reclaimed > 0 { human(r.reclaimed) } else { "" }
+            let message = if r.message.is_empty() { "" } else { "  ${r.message}" }
+            tell("[${r.status.name()}] ${right(bytes, 10)}  ${r.id}$message")
+        }
+        outcomes.push(r)
+    }
+    if o.json { tell(outcome_json(outcomes, reclaimed)) } else {
+        tell("\n== result ==")
+        if ready == 0 { tell("nothing was actionable") }
+        tell("reclaimed  ${human(reclaimed)}")
+        tell("failed     $failed")
+        tell("\n~/.Trash now holds ${human(on_disk(std.path.join(home, ".Trash")))}.")
+        tell("Those bytes are still on disk until you empty it in Finder.")
+        tell("Nothing here used `rm`; every item can be put back.")
+    }
+    if failed > 0 { 1 } else { 0 }
+}
+
+priv fn confirm(count: u64, bytes: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("\nApply $count task(s), ~${human(bytes)} to the Trash? [y/N] ")?
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 { if b.view_of()[b.len() - 1] == '\n' { break } }
+    let text = b.to_str() ?? ""
+    // Only the first line counts, so a bare Enter is always "no".
+    let answer = text.split("\n")[0].trim()
+    answer == "y" || answer == "Y" || answer == "yes"
+}
+
+priv fn init(home: str, force: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let dir = std.path.join(home, ".config/dclean")
+    let dest = std.path.join(dir, "tasks.toml")
+    if !force && std.sys.Fs.exists(dest)? { fail Problem { message: "$dest already exists (use --force to overwrite)" } }
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(dest, DEFAULT_MANIFEST)?
+    say("wrote $dest")?
+}
+
+priv fn doctor(m: Manifest, pc: Machine, source: str) needs { Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    say("manifest  $source")?
+    say("home      ${pc.home}")?
+    say("trash     ${pc.mover} ${if is_file(pc.mover) { "ok" } else { "MISSING" }}")?
+    say("\nroots allowed for trashing:")?
+    for r in m.roots { say("  ${if (try Probe.follow(r)).is_ok() { "ok     " } else { "absent " }} $r")? }
+    say("\nprograms:")?
+    let programs: Vec<str> = []
+    for t in m.tasks {
+        let name = match t.action { .Command { job, .. } => job.program.clone(), .GitWorktreePrune { .. } => "git", _ => continue }
+        if !programs.contains(name) { programs.push(name) }
+    }
+    programs.sort()
+    for p in programs {
+        match which(p, pc.search) {
+            .Some(path) => say("  ok      $p -> $path")?,
+            .None => say("  MISSING $p")?,
+        }
+    }
+}
