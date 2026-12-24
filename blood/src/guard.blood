@@ -1,0 +1,85 @@
+/// The guardrail: the last word on whether a path may be trashed. Refusing is the default for anything
+/// surprising, because a wrong refusal costs a skipped task and a wrong yes costs somebody their files.
+namespace dclean
+
+@derive(Eq, Show)
+pub enum Verdict { Allow, Missing, Deny { why: str } }
+
+pub struct Guard {
+    home: str,
+    roots: Vec<str>,
+    protect: Vec<str>,
+    min_depth: u64,
+}
+
+fn real(path: str) -> str needs { Probe } { Probe.resolve(path) ?? path.clone() }
+
+pub fn Guard.new(home: str, roots: Vec<str>, protect: Vec<str>, min_depth: u64) -> Guard needs { Probe } {
+    let rs: Vec<str> = []
+    for r in roots { rs.push(real(r)) }
+    let ps: Vec<str> = []
+    for p in protect {
+        ps.push(real(p))
+        ps.push(p.clone())
+    }
+    Guard { home: real(home), roots: rs, protect: ps, min_depth }
+}
+
+fn has_parent_dir(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+/// True when `path` is `dir` or below it, compared by whole components.
+fn under(path: str, dir: str) -> bool {
+    if dir == "/" { return path.starts_with("/") }
+    path == dir || (path.starts_with(dir) && path.byte(dir.len()) == '/')
+}
+
+fn depth_below(home: str, path: str) -> Option<u64> {
+    if !under(path, home) { return .None }
+    let n: u64 = 0
+    let rest: str = path[home.len()..path.len()].clone()
+    for part in rest.split("/") {
+        if !part.is_empty() { n += 1 }
+    }
+    .Some(n)
+}
+
+pub fn Guard.check(g: Guard, path: str) -> Verdict needs { Probe } {
+    if !path.starts_with("/") { return .Deny { why: "not an absolute path" } }
+    if has_parent_dir(path) { return .Deny { why: "contains `..`" } }
+
+    let st = try { Probe.stat(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .Missing }
+            return .Deny { why: "cannot stat: ${kind.message()}" }
+        }
+    }
+    if st.kind == .Symlink { return .Deny { why: "is a symlink" } }
+
+    let resolved = try { Probe.resolve(path)? } catch {
+        std.sys.IoError { kind, .. } => { return .Deny { why: "cannot canonicalize: ${kind.message()}" } }
+    }
+    if g.protect.contains(resolved) || g.protect.contains(path) { return .Deny { why: "protected path" } }
+
+    if depth_below(g.home, resolved) is .Some(depth) {
+        if depth < g.min_depth {
+            return .Deny { why: "only $depth level(s) below home, minimum is ${g.min_depth}" }
+        }
+    }
+
+    let inside = false
+    for r in g.roots { if under(resolved, r) { inside = true } }
+    if !inside { return .Deny { why: "outside every allowed root" } }
+
+    let parent = std.path.parent(resolved) ?? "/"
+    let same = try { Probe.stat(resolved)?.dev == Probe.stat(parent)?.dev } catch {
+        std.sys.IoError { .. } => true
+    }
+    if !same { return .Deny { why: "is a mount point" } }
+    .Allow
+}
+

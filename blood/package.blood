@@ -1,0 +1,14 @@
+/// dclean, rewritten in Blood. The Rust original is one folder up and is not touched by this one.
+Package {
+    name: "dclean"
+    version: "0.1.0"
+    src: "src"
+    entry: "dclean.main"
+    toolchain: "0.0.22"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+    // No C code of its own. Disk usage (`st_blocks`) is only on `std.os.Libc`, which needs this.
+    ffi: Ffi {}
+}

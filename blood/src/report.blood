@@ -1,0 +1,100 @@
+/// What dclean prints. JSON field order matches the Rust version, so the two can be compared.
+namespace dclean
+
+/// Pads `text` on the left to `width` characters.
+pub fn right(text: str, width: u64) -> str { "${gap(text, width)}$text" }
+
+/// Pads `text` on the right to `width` characters.
+pub fn left(text: str, width: u64) -> str { "$text${gap(text, width)}" }
+
+priv fn gap(text: str, width: u64) -> str {
+    let have: u64 = 0
+    for _ in text.chars() { have += 1 }
+    let out: str = ""
+    for _ in have..std.num.max(width, have) { out.push(" ") }
+    out
+}
+
+pub fn show_plan(p: Plan, source: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out: Vec<str> = ["manifest: $source", ""]
+    for i in p.items {
+        let blocked = i.blocked()
+        let size = match i.estimate() {
+            .None => "?",
+            .Some(b) => if blocked is .None { human(b) } else { "-" },
+        }
+        out.push("${if blocked is .None { "•" } else { " " }} ${left(i.id, 28)} ${right(size, 10)}  ${i.desc}")
+        if i.note is .Some(n) { out.push("    note: $n") }
+        if blocked is .Some(why) { out.push("    skip: $why") }
+        match i.detail {
+            .Trash { targets, denied, missing } => {
+                for t in targets { out.push("    trash ${right(human(t.bytes), 10)}  ${t.path}") }
+                for d in denied { out.push("    DENY  ${right("", 10)}  ${d.path} — ${d.why}") }
+                if !missing.is_empty() { out.push("    gone  ${missing.len()} path(s) already absent") }
+            }
+            .Command { job, measure, before, .. } => {
+                let dir = if job.cwd is .Some(c) { " (in $c)" } else { "" }
+                out.push("    run   ${job.program} ${std.text.join(job.args, " ")}$dir")
+                if measure is .Some(m) { out.push("    watch ${right(human(before ?? 0), 10)}  $m") }
+            }
+            .Prune { repos } => {
+                for r in repos {
+                    if r.error is .Some(e) { out.push("    ERR   ${r.path} — $e") }
+                    else if r.stale.is_empty() { out.push("    clean ${r.path}") }
+                    else { out.push("    prune ${r.path} (${r.stale.len()} record(s))") }
+                }
+            }
+        }
+        out.push("")
+    }
+    out.push("estimated reclaim: ${human(p.total())}\n")
+    std.sys.Stdio.write_out(std.text.join(out, "\n"))?
+}
+
+pub fn show_list(m: Manifest, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        let rows: Vec<TaskRow> = []
+        for t in m.tasks { rows.push(TaskRow { desc: t.desc.clone(), enabled: t.enabled, id: t.id.clone(), kind: t.action.name(), tier: t.tier.name() }) }
+        std.sys.Stdio.write_out("${std.json.encode_pretty(rows)}\n")?
+        return
+    }
+    for t in m.tasks {
+        let flag = if t.enabled { " " } else { "-" }
+        std.sys.Stdio.write_out("$flag ${left(t.id, 28)} ${left(t.tier.name(), 5)} ${left(t.action.name(), 18)} ${t.desc}\n")?
+        if t.note is .Some(n) { std.sys.Stdio.write_out("      $n\n")? }
+    }
+}
+
+@derive(std.Json) priv struct TaskRow { desc: str, enabled: bool, id: str, kind: str, tier: str }
+@derive(std.Json) priv struct TargetRow { bytes: u64, path: str }
+@derive(std.Json) priv struct ItemRow {
+    actionable: bool,
+    blocked: Option<str>,
+    desc: str,
+    estimate_bytes: Option<u64>,
+    id: str,
+    targets: Vec<TargetRow>,
+    tier: str,
+}
+@derive(std.Json) priv struct PlanDoc { items: Vec<ItemRow>, total_bytes: u64 }
+@derive(std.Json) priv struct OutcomeRow { id: str, message: str, reclaimed_bytes: u64, status: str }
+@derive(std.Json) priv struct OutcomeDoc { outcomes: Vec<OutcomeRow>, reclaimed_bytes: u64 }
+
+pub fn plan_json(p: Plan) -> str {
+    let items: Vec<ItemRow> = []
+    for i in p.items {
+        let rows: Vec<TargetRow> = []
+        if i.detail is .Trash { targets, .. } { for t in targets { rows.push(TargetRow { bytes: t.bytes, path: t.path.clone() }) } }
+        items.push(ItemRow {
+            actionable: i.blocked() is .None, blocked: i.blocked(), desc: i.desc.clone(), estimate_bytes: i.estimate(),
+            id: i.id.clone(), targets: rows, tier: i.tier.name(),
+        })
+    }
+    std.json.encode_pretty(PlanDoc { items, total_bytes: p.total() })
+}
+
+pub fn outcome_json(all: Vec<Outcome>, reclaimed: u64) -> str {
+    let rows: Vec<OutcomeRow> = []
+    for o in all { rows.push(OutcomeRow { id: o.id.clone(), message: o.message.clone(), reclaimed_bytes: o.reclaimed, status: o.status.name() }) }
+    std.json.encode_pretty(OutcomeDoc { outcomes: rows, reclaimed_bytes: reclaimed })
+}

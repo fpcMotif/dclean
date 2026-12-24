@@ -1,0 +1,226 @@
+/// The task file: what to clean, and what must never be touched.
+namespace dclean
+
+/// Anything wrong that the person running dclean should read.
+pub struct Problem { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Tier { Safe, Ask }
+
+pub fn Tier.parse(text: str) -> Tier fails { Problem } {
+    match text {
+        "safe" => .Safe,
+        "ask" => .Ask,
+        _ => fail Problem { message: "unknown tier \"$text\" (expected \"safe\" or \"ask\")" },
+    }
+}
+
+pub fn Tier.name(t: Tier) -> str { match t { .Safe => "safe", .Ask => "ask" } }
+
+pub enum Action {
+    /// Move a fixed set of paths to the Trash.
+    Trash { paths: Vec<str> },
+    /// Keep the `keep` newest matches and trash the rest.
+    KeepLatest { pattern: str, keep: u64 },
+    /// Run a command. What it reclaimed is the change in size of `measure`.
+    Command { job: Job, measure: Option<str> },
+    /// `git worktree prune` in each repo.
+    GitWorktreePrune { repos: Vec<str> },
+}
+
+pub fn Action.name(a: Action) -> str {
+    match a {
+        .Trash { .. } => "trash",
+        .KeepLatest { .. } => "keep_latest",
+        .Command { .. } => "command",
+        .GitWorktreePrune { .. } => "git_worktree_prune",
+    }
+}
+
+pub struct Task {
+    pub id: str,
+    pub desc: str,
+    pub tier: Tier,
+    pub enabled: bool,
+    pub note: Option<str>,
+    pub action: Action,
+}
+
+pub struct Manifest {
+    pub roots: Vec<str>,
+    pub protect: Vec<str>,
+    pub min_depth: u64,
+    pub tasks: Vec<Task>,
+}
+
+/// A cleanup command that has not finished in five minutes is wedged, not slow.
+const DEFAULT_TIMEOUT_SECS: u64 = 300
+
+priv fn under_home(raw: str, home: str) -> str {
+    let rest: str = raw[2..raw.len()].clone()
+    std.path.join(home, rest)
+}
+
+/// Expands a leading `~` and refuses anything still relative.
+pub fn expand(raw: str, home: str) -> str fails { Problem } {
+    let p = if raw == "~" { home.clone() } else if raw.starts_with("~/") { under_home(raw, home) } else { raw.clone() }
+    if !p.starts_with("/") {
+        fail Problem { message: "path \"$raw\" is not absolute (use an absolute path or a leading ~/)" }
+    }
+    p
+}
+
+priv fn expand_all(raw: Vec<str>, home: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    for r in raw { out.push(expand(r, home)?) }
+    out
+}
+
+/// One TOML table, read field by field. `at` names it in error messages.
+priv struct Fields { at: str, entries: Vec<toml.Entry> }
+
+priv fn Fields.of(at: str, v: toml.Value, known: Vec<str>) -> Fields fails { Problem } {
+    let .Table(entries) = v else { fail Problem { message: "$at: expected a table" } }
+    let out = Fields { at: at.clone(), entries: [] }
+    for e in entries {
+        // A misspelled field is an error. Ignoring it could mean cleaning the wrong thing.
+        if !known.contains(e.key) { fail Problem { message: "$at: unknown field `${e.key}`, expected one of ${std.text.join(known, ", ")}" } }
+        out.entries.push(e.clone())
+    }
+    out
+}
+
+priv fn Fields.get(f: Fields, key: str) -> Option<toml.Value> {
+    for e in f.entries { if e.key == key { return .Some(e.value.clone()) } }
+    .None
+}
+
+priv fn Fields.wrong(f: Fields, key: str, want: str) -> Problem { Problem { message: "${f.at}: `$key` must be $want" } }
+
+priv fn Fields.text(f: Fields, key: str) -> Option<str> fails { Problem } {
+    match f.get(key) { .None => .None, .Some(.Str(v)) => .Some(v.clone()), .Some(_) => fail f.wrong(key, "a string") }
+}
+
+priv fn Fields.need(f: Fields, key: str) -> str fails { Problem } {
+    let .Some(v) = f.text(key)? else { fail Problem { message: "${f.at}: missing field `$key`" } }
+    v
+}
+
+priv fn Fields.flag(f: Fields, key: str, fallback: bool) -> bool fails { Problem } {
+    match f.get(key) { .None => fallback, .Some(.Bool(v)) => v, .Some(_) => fail f.wrong(key, "true or false") }
+}
+
+priv fn Fields.count(f: Fields, key: str) -> Option<u64> fails { Problem } {
+    match f.get(key) {
+        .None => .None,
+        .Some(.Int(v)) if v >= 0 => .Some(v.to_u64()),
+        .Some(_) => fail f.wrong(key, "a whole number, zero or more"),
+    }
+}
+
+priv fn Fields.texts(f: Fields, key: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    match f.get(key) {
+        .None => {}
+        .Some(.Array(items)) => {
+            for i in items {
+                let .Str(v) = i else { fail f.wrong(key, "a list of strings") }
+                out.push(v.clone())
+            }
+        }
+        .Some(_) => fail f.wrong(key, "a list of strings"),
+    }
+    out
+}
+
+pub fn Manifest.parse(text: str, home: str) -> Manifest fails { Problem } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail Problem { message: "parsing manifest TOML: line $line, column $col: $msg" },
+    }
+    let top = Fields.of("manifest", doc, ["safety", "task"])?
+    let safety = Fields.of("[safety]", top.get("safety") ?? toml.Value.Table { entries: [] }, ["roots", "protect", "min_depth_below_home"])?
+
+    let roots = expand_all(safety.texts("roots")?, home)?
+    if roots.is_empty() { for r in DEFAULT_ROOTS { roots.push(std.path.join(home, r)) } }
+
+    let protect: Vec<str> = [home.clone()]
+    for p in PROTECTED_AT_HOME { protect.push(std.path.join(home, p)) }
+    for p in PROTECTED { protect.push(p.clone()) }
+    for p in expand_all(safety.texts("protect")?, home)? { protect.push(p.clone()) }
+    // A root grants access to its children, never to itself. Declaring `~/src` as a root must not
+    // make `~/src` trashable.
+    for r in roots { protect.push(r.clone()) }
+
+    let tasks: Vec<Task> = []
+    match top.get("task") {
+        .None => {}
+        .Some(.Array(items)) => {
+            for i in items {
+                let t = compile(i, home)?
+                for seen in tasks { if seen.id == t.id { fail Problem { message: "duplicate task id \"${t.id}\"" } } }
+                tasks.push(t)
+            }
+        }
+        .Some(_) => fail top.wrong("task", "a list of tables, written [[task]]"),
+    }
+    Manifest { roots, protect, min_depth: safety.count("min_depth_below_home")? ?? 2, tasks }
+}
+
+priv fn compile(v: toml.Value, home: str) -> Task fails { Problem } {
+    let id = v.get_str("id") ?? "?"
+    let at = "task \"$id\""
+    let f = Fields.of(at, v, [
+        "id", "desc", "kind", "tier", "enabled", "note", "paths", "glob", "keep", "program", "args", "cwd", "measure",
+        "timeout_secs", "repos",
+    ])?
+    // Read every field, even one this kind ignores, so a wrong type is never silent.
+    let paths = f.texts("paths")?
+    let glob = f.text("glob")?
+    let keep = f.count("keep")? ?? 1
+    let program = f.text("program")?
+    let args = f.texts("args")?
+    let cwd = f.text("cwd")?
+    let measure = f.text("measure")?
+    let timeout_secs = f.count("timeout_secs")? ?? DEFAULT_TIMEOUT_SECS
+    let repos = f.texts("repos")?
+    let kind = f.need("kind")?
+    let action = try {
+        match kind {
+            "trash" => {
+                if paths.is_empty() { fail Problem { message: "kind=\"trash\" requires a non-empty `paths`" } }
+                Action.Trash { paths: expand_all(paths, home)? }
+            }
+            "keep_latest" => {
+                let .Some(g) = glob else { fail Problem { message: "kind=\"keep_latest\" requires `glob`" } }
+                if keep == 0 { fail Problem { message: "`keep` must be >= 1 (use kind=\"trash\" to remove everything)" } }
+                Action.KeepLatest { pattern: expand(g, home)?, keep }
+            }
+            "command" => {
+                let .Some(p) = program else { fail Problem { message: "kind=\"command\" requires `program`" } }
+                let dir: Option<str> = if cwd is .Some(c) { .Some(expand(c, home)?) } else { .None }
+                let watch: Option<str> = if measure is .Some(m) { .Some(expand(m, home)?) } else { .None }
+                Action.Command { job: Job { program: p.clone(), args, cwd: dir, timeout_secs }, measure: watch }
+            }
+            "git_worktree_prune" => {
+                if repos.is_empty() { fail Problem { message: "kind=\"git_worktree_prune\" requires a non-empty `repos`" } }
+                Action.GitWorktreePrune { repos: expand_all(repos, home)? }
+            }
+            _ => fail Problem { message: "unknown kind \"$kind\"" },
+        }
+    } catch { Problem { message } => fail Problem { message: "$at: $message" } }
+    let tier = try { Tier.parse(f.text("tier")? ?? "safe")? } catch { Problem { message } => fail Problem { message: "$at: $message" } }
+    Task { id: f.need("id")?, desc: f.need("desc")?, tier, enabled: f.flag("enabled", true)?, note: f.text("note")?, action }
+}
+
+const DEFAULT_ROOTS: [str; 10] = [
+    "Library/Caches", "Library/Logs", "Library/Developer", "Library/Application Support/Caches", "Downloads", ".cache",
+    ".npm", ".bun", ".cargo", ".rustup",
+]
+
+/// Exact paths that may never be trashed, even though their children may be.
+const PROTECTED_AT_HOME: [str; 18] = [
+    "Library", "Library/Caches", "Library/Developer", "Library/Application Support", "Downloads", "Documents", "Desktop",
+    "Movies", "Music", "Pictures", ".cache", ".config", ".ssh", ".gnupg", ".cargo", ".rustup", ".npm", ".bun",
+]
+
+const PROTECTED: [str; 9] = ["/", "/System", "/Users", "/Applications", "/Library", "/usr", "/var", "/etc", "/opt"]

@@ -1,0 +1,51 @@
+/// How much disk a path uses, and how to say it.
+namespace dclean
+
+/// Allocated bytes at and below `path`, as `du` counts them, except that a file with several
+/// names (hard links) counts once for each. Symlinks are counted, never followed. An
+/// unreadable entry counts as zero instead of stopping the walk.
+pub fn on_disk(path: str) -> u64 needs { Probe, std.tasks.Tasks } {
+    let total: u64 = 0
+    // Open folders one level at a time until there is enough separate work to share out.
+    let level: Vec<str> = [path.clone()]
+    while !level.is_empty() && level.len() < 64 {
+        let next: Vec<str> = []
+        for p in level { total += visit(p, mut next) }
+        level = next
+    }
+    let parts = std.tasks.par_map_dynamic(level, 4) { p => walk_from(p) }
+    for bytes in parts { total += bytes }
+    total
+}
+
+priv fn walk_from(path: str) -> u64 needs { Probe } {
+    let total: u64 = 0
+    let todo: Vec<str> = [path.clone()]
+    loop {
+        let p = todo.pop() catch { NotFound {} => break }
+        total += visit(p, mut todo)
+    }
+    total
+}
+
+/// Counts `path` itself and, for a folder, adds its entries to `todo`.
+priv fn visit(path: str, mut todo: Vec<str>) -> u64 needs { Probe } {
+    let u = try { Probe.usage(path)? } catch { std.sys.IoError { .. } => { return 0 } }
+    if u.is_dir {
+        let entries = Probe.list(path) ?? []
+        for e in entries { todo.push(std.path.join(path, e.name)) }
+    }
+    u.bytes
+}
+
+pub fn human(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let v = bytes.to_f64()
+    let i: u64 = 0
+    while v >= 1024.0 && i < units.len() - 1 {
+        v = v / 1024.0
+        i += 1
+    }
+    "${std.text.fmt_f64_fixed_ties_even(v, 1)} ${units[i]}"
+}

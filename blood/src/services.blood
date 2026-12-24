@@ -1,0 +1,116 @@
+/// What dclean may do to the outside world, split by danger.
+///
+/// Planning holds `Probe` and `GitPreview`, which only look. Everything that changes the machine is
+/// in `Actions`, and only `apply` holds it. The compiler refuses a plan that tries to act.
+namespace dclean
+
+@derive(Copy, Eq)
+pub struct Usage { pub bytes: u64, pub is_dir: bool }
+
+/// A read-only view of the disk.
+pub shareable service Probe {
+    /// `path` itself: a symlink answers as a symlink.
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    /// What `path` leads to, through symlinks.
+    fn follow(path: str) -> std.sys.Stat fails { std.sys.IoError };
+    fn resolve(path: str) -> str fails { std.sys.IoError };
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError };
+    /// Allocated bytes, as `du` counts them.
+    fn usage(path: str) -> Usage fails { std.sys.IoError };
+}
+
+pub layer Probe.Disk: Probe needs { std.sys.Fs, std.os.Libc } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn follow(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn usage(path: str) -> Usage fails { std.sys.IoError } {
+        let st = try { std.os.lstat_bytes(path)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+        Usage { bytes: std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512, is_dir: std.sys.stat_meta(st).kind == .Dir }
+    }
+}
+
+pub struct Preview { pub stale: Vec<str>, pub error: Option<str> }
+
+/// Asks git what it would prune, with `-n`, so nothing is pruned.
+pub shareable service GitPreview {
+    fn stale_worktrees(repo: str) -> Preview;
+}
+
+pub layer GitPreview.Git: GitPreview needs { std.sys.Process } {
+    fn stale_worktrees(repo: str) -> Preview {
+        let out = try { std.sys.Process.run_status(git(repo, ["worktree", "prune", "-n", "-v"]))? } catch {
+            std.sys.IoError { kind, .. } => { return Preview { stale: [], error: .Some(kind.message()) } }
+        }
+        let stale: Vec<str> = []
+        for text in [out.stdout, out.stderr] {
+            for line in text.lines() { if !line.trim().is_empty() { stale.push(line.clone()) } }
+        }
+        Preview { stale, error: if succeeded(out.status) { .None } else { .Some("git exited ${out.status}") } }
+    }
+}
+
+pub struct Job { pub program: str, pub args: Vec<str>, pub cwd: Option<str>, pub timeout_secs: u64 }
+
+/// Why an action failed, as one line for the report.
+pub struct Failed { pub why: str }
+
+/// Everything that changes the machine.
+pub service Actions {
+    /// Hands `paths` to the trash mover in one call.
+    fn trash(paths: Vec<str>) fails { Failed };
+    fn run(job: Job) fails { Failed };
+    fn prune_worktrees(repo: str) fails { Failed };
+}
+
+pub layer Actions.Live(mover: str): Actions needs { std.sys.Process } {
+    fn trash(paths: Vec<str>) fails { Failed } {
+        let cmd = std.sys.command(mover)
+        for p in paths { std.sys.arg(mut cmd, p) }
+        finish(cmd)?
+    }
+    fn run(job: Job) fails { Failed } {
+        let cmd = std.sys.command(job.program)
+        for a in job.args { std.sys.arg(mut cmd, a) }
+        if job.cwd is .Some(dir) { std.sys.in_dir(mut cmd, dir) }
+        // Zero would mean "no limit" to Blood, so the shortest limit is one nanosecond.
+        let most = std.u64.MAX / 1_000_000_000
+        std.sys.timeout(mut cmd, std.num.max(std.num.min(job.timeout_secs, most) * 1_000_000_000, 1))
+        // Blood stops the command's whole process group, so a child it started can't hold up the run.
+        try { finish_timed(cmd)? } catch {
+            TimedOut {} => fail Failed { why: "timed out after ${job.timeout_secs}s and was killed" },
+            _ => ?
+        }
+    }
+    fn prune_worktrees(repo: str) fails { Failed } { finish(git(repo, ["worktree", "prune", "-v"]))? }
+}
+
+@derive(Copy) priv struct TimedOut {}
+
+priv fn git(repo: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+priv fn succeeded(status: std.sys.Exit) -> bool { status is .Code(0) }
+
+/// Runs `cmd` with nothing on stdin, so a command that prompts gets end of file instead of waiting.
+priv fn finish_timed(cmd: std.sys.Command) needs { std.sys.Process } fails { Failed, TimedOut } {
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail TimedOut {},
+        std.sys.IoError { kind, .. } => fail Failed { why: kind.message() },
+    }
+    if !succeeded(out.status) { fail Failed { why: first_line(out.stderr) } }
+}
+
+priv fn finish(cmd: std.sys.Command) needs { std.sys.Process } fails { Failed } {
+    try { finish_timed(cmd)? } catch { TimedOut {} => fail Failed { why: "timed out" }, _ => ? }
+}
+
+pub fn first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim() } }
+    "(no output)"
+}

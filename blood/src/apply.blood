@@ -1,0 +1,58 @@
+/// Carries out a plan. A failure is recorded and the run goes on.
+namespace dclean
+
+@derive(Copy, Eq, Show)
+pub enum Status { Done, Skipped, Failed }
+
+pub fn Status.name(s: Status) -> str { match s { .Done => "done", .Skipped => "skip", .Failed => "FAIL" } }
+
+pub struct Outcome { pub id: str, pub status: Status, pub reclaimed: u64, pub message: str }
+
+/// Keeps each call to the mover well under the system's limit on arguments.
+const TRASH_BATCH: u64 = 64
+
+pub fn apply(i: Item) -> Outcome needs { Actions, Probe, std.tasks.Tasks } {
+    if i.blocked() is .Some(why) { return Outcome { id: i.id.clone(), status: .Skipped, reclaimed: 0, message: why } }
+    let reclaimed: u64 = 0
+    let errors: Vec<str> = []
+    let done: str = ""
+    match i.detail {
+        .Trash { targets, .. } => {
+            let from: u64 = 0
+            while from < targets.len() {
+                let to = std.num.min(from + TRASH_BATCH, targets.len())
+                let paths: Vec<str> = []
+                let bytes: u64 = 0
+                for n in from..to {
+                    paths.push(targets[n].path.clone())
+                    bytes += targets[n].bytes
+                }
+                try { Actions.trash(paths)?; reclaimed += bytes } catch { Failed { why } => errors.push(why) }
+                from = to
+            }
+            done = "${targets.len()} item(s) trashed"
+        }
+        .Command { job, resolved, measure, before, .. } => {
+            let found = Job { program: resolved.clone() ?? job.program.clone(), ..job.clone() }
+            try { Actions.run(found)? } catch { Failed { why } => errors.push(why) }
+            if measure is .Some(m) { reclaimed = less(before ?? 0, on_disk(m)) }
+        }
+        .Prune { repos } => {
+            let pruned: u64 = 0
+            for r in repos {
+                if r.stale.is_empty() { continue }
+                try {
+                    Actions.prune_worktrees(r.path)?
+                    pruned += r.stale.len()
+                    reclaimed += less(r.before, on_disk(worktree_records(r.path)))
+                } catch { Failed { why } => errors.push(why) }
+            }
+            done = "$pruned worktree record(s) pruned"
+        }
+    }
+    if errors.is_empty() { Outcome { id: i.id.clone(), status: .Done, reclaimed, message: done } }
+    else { Outcome { id: i.id.clone(), status: .Failed, reclaimed, message: std.text.join(errors, "; ") } }
+}
+
+/// `a - b`, or zero if the folder grew.
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
